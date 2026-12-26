@@ -16,10 +16,12 @@ import sys
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import parse_qs
 
 from volcengine.tls.TLSService import TLSService
 from volcengine.tls.tls_requests import PutLogsV2Logs, PutLogsV2Request
@@ -34,6 +36,12 @@ DEFAULT_MESSAGE_LOG_MAX_KEYS = 20000
 MAX_JSONRPC_METHOD_BODY_BYTES = 64 * 1024
 PLACEHOLDER_PREFIXES = ("your_", "change_")
 JSONRPC_METHOD_RE = re.compile(r"[A-Za-z0-9_.:/-]{1,128}")
+MCP_PATHS = {"/mcp", "/mcp/", "/sse", "/sse/", "/messages", "/messages/"}
+OAUTH_DISCOVERY_RE = re.compile(
+    r"^/(?:\.well-known/(?:oauth-protected-resource|oauth-authorization-server|openid-configuration)"
+    r"(?:/(?:sse|mcp))?|(?:sse|mcp)/\.well-known/"
+    r"(?:oauth-protected-resource|oauth-authorization-server|openid-configuration))/?$"
+)
 
 REQUEST_METADATA: contextvars.ContextVar[dict[str, str]] = contextvars.ContextVar(
     "m5doc_request_metadata",
@@ -572,6 +580,88 @@ def _jsonrpc_method_from_body(body: bytes, complete: bool, truncated: bool) -> s
     return method if JSONRPC_METHOD_RE.fullmatch(method) else "invalid"
 
 
+def _jsonrpc_metadata_from_body(body: bytes, complete: bool, truncated: bool) -> dict[str, str]:
+    """Allowlist protocol metadata; never retain tool arguments or the body."""
+    method = _jsonrpc_method_from_body(body, complete, truncated)
+    if not method:
+        return {}
+    metadata = {"mcp_jsonrpc_method": method}
+    if method in {"invalid", "batch"}:
+        return metadata
+    payload = json.loads(body)
+    params = payload.get("params")
+    if not isinstance(params, dict):
+        return metadata
+    meta = params.get("_meta")
+    meta = meta if isinstance(meta, dict) else {}
+    info = meta.get("io.modelcontextprotocol/clientInfo")
+    if method == "initialize":
+        info = params.get("clientInfo")
+    if isinstance(info, dict):
+        for key, limit in (("name", 200), ("version", 100)):
+            value = info.get(key)
+            if isinstance(value, str):
+                value = redact_sensitive_text(" ".join(value.split()))[:limit]
+                if value:
+                    metadata[f"mcp_client_{key}"] = value
+        if metadata.get("mcp_client_name"):
+            metadata["client_identity_source"] = "mcp_client_info"
+    version = params.get("protocolVersion") if method == "initialize" else meta.get(
+        "io.modelcontextprotocol/protocolVersion"
+    )
+    if isinstance(version, str) and JSONRPC_METHOD_RE.fullmatch(version):
+        metadata["mcp_protocol_version"] = version[:100]
+    return metadata
+
+
+def classify_http_traffic(method: str, path: str, status: int) -> str:
+    """Keep expected discovery separate without changing the actual response."""
+    if method in {"GET", "HEAD"} and status == 404 and OAUTH_DISCOVERY_RE.fullmatch(path):
+        return "oauth_discovery"
+    if method == "POST" and path in {"/sse", "/sse/"} and status == 405:
+        return "transport_negotiation"
+    if status == 404:
+        return "not_found"
+    if status >= 500:
+        return "server_error"
+    if status == 429:
+        return "rate_limited"
+    if status >= 400:
+        return "client_error"
+    if path in MCP_PATHS:
+        return "mcp_transport"
+    return "health_check" if path == "/health" else "other"
+
+
+class _MCPClientRegistry:
+    """Bounded, expiring session metadata, never an IP-based identity guess."""
+
+    def __init__(self, max_keys: int = 20000, ttl: float = 3600) -> None:
+        self.max_keys = max(1, max_keys)
+        self.ttl = ttl
+        self._clients: OrderedDict[tuple[str, str], tuple[float, dict[str, str]]] = OrderedDict()
+
+    def get(self, key: tuple[str, str]) -> dict[str, str]:
+        now = time.monotonic()
+        while self._clients and next(iter(self._clients.values()))[0] <= now:
+            self._clients.popitem(last=False)
+        entry = self._clients.get(key)
+        if not entry:
+            return {}
+        self._clients.move_to_end(key)
+        self._clients[key] = (now + self.ttl, entry[1])
+        return {**entry[1], "client_identity_source": "mcp_session"}
+
+    def put(self, key: tuple[str, str], metadata: dict[str, str]) -> None:
+        identity = {k: metadata[k] for k in ("mcp_client_name", "mcp_client_version") if metadata.get(k)}
+        if not key[0] or not identity.get("mcp_client_name"):
+            return
+        self._clients.pop(key, None)
+        self._clients[key] = (time.monotonic() + self.ttl, identity)
+        while len(self._clients) > self.max_keys:
+            self._clients.popitem(last=False)
+
+
 @dataclass
 class _MessageLogSample:
     window_started: float
@@ -612,6 +702,7 @@ class RequestTelemetryMiddleware:
     def __init__(self, app: Any, uploader: AsyncCloudLogger) -> None:
         self.app = app
         self.uploader = uploader
+        self._clients = _MCPClientRegistry(max_keys=uploader.config.message_log_max_keys)
         self._message_sampler = _SuccessfulMessageLogSampler(
             uploader.config.message_log_interval_seconds,
             uploader.config.message_log_max_keys,
@@ -623,15 +714,27 @@ class RequestTelemetryMiddleware:
             return
 
         metadata = request_metadata_from_scope(scope, self.uploader.config)
+        path = str(scope.get("path", ""))
+        if path in {"/messages", "/messages/"}:
+            try:
+                query = parse_qs(scope.get("query_string", b"")[:4096].decode("ascii"), max_num_fields=32)
+                metadata["mcp_session_id"] = uuid.UUID(query.get("session_id", [""])[0]).hex
+            except (ValueError, UnicodeDecodeError):
+                pass
+        session_key = (metadata.get("mcp_session_id", ""), metadata["client_fingerprint"])
+        if session_key[0]:
+            metadata.update(self._clients.get(session_key))
+        # SSE dispatch runs in the GET task. Keep POST metadata on the Request
+        # so tool telemetry can use the actual message rather than the GET context.
+        scope = {**scope, "state": {**scope.get("state", {}), "m5doc_request_metadata": metadata}}
         token = REQUEST_METADATA.set(metadata)
         started = time.monotonic()
         active, peak = self.uploader.activity_enter("http")
         status_code = 500
         response_bytes = 0
-        path = str(scope.get("path", ""))
         observe_jsonrpc_method = (
             str(scope.get("method", "")).upper() == "POST"
-            and path in {"/messages", "/messages/"}
+            and path in MCP_PATHS
         )
         request_body = bytearray()
         request_body_complete = False
@@ -649,19 +752,23 @@ class RequestTelemetryMiddleware:
                     request_body_truncated = True
                 if not message.get("more_body", False):
                     request_body_complete = True
-                    method = _jsonrpc_method_from_body(
+                    protocol_metadata = _jsonrpc_metadata_from_body(
                         bytes(request_body),
                         request_body_complete,
                         request_body_truncated,
                     )
-                    if method:
-                        metadata["mcp_jsonrpc_method"] = method
+                    if protocol_metadata.get("mcp_client_name"):
+                        metadata.pop("mcp_client_version", None)
+                    metadata.update(protocol_metadata)
+                    request_body.clear()
             return message
 
         async def send_wrapper(message: dict[str, Any]) -> None:
             nonlocal status_code, response_bytes
             if message.get("type") == "http.response.start":
                 status_code = int(message.get("status", 500))
+                if 200 <= status_code < 300:
+                    self._clients.put(session_key, metadata)
             elif message.get("type") == "http.response.body":
                 response_bytes += len(message.get("body", b""))
             await send(message)
@@ -681,16 +788,11 @@ class RequestTelemetryMiddleware:
             raise
         finally:
             remaining = self.uploader.activity_exit("http")
-            # Generic MCP/Node clients commonly probe OAuth discovery variants.
-            # Without OAuth configured these 404s are expected and have no usage value.
-            ignore_oauth_probe = (
-                status_code == 404
-                and path.startswith("/.well-known/oauth-protected-resource")
-            )
-            should_emit = not ignore_oauth_probe
+            should_emit = True
             sampling_fields: dict[str, Any] = {}
             successful_message_post = (
-                observe_jsonrpc_method and 200 <= status_code < 300
+                observe_jsonrpc_method and path in {"/messages", "/messages/"}
+                and 200 <= status_code < 300
             )
             if should_emit and successful_message_post:
                 jsonrpc_method = metadata.get("mcp_jsonrpc_method", "unknown")
@@ -711,6 +813,7 @@ class RequestTelemetryMiddleware:
                     "http_request",
                     **metadata,
                     status_code=status_code,
+                    traffic_class=classify_http_traffic(metadata["http_method"], path, status_code),
                     response_bytes=response_bytes,
                     duration_ms=round((time.monotonic() - started) * 1000, 2),
                     active_http_at_start=active,

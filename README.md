@@ -1,9 +1,58 @@
-# m5doc_mcp
-m5官方文档的mcp服务器
+# M5Stack Documentation MCP Server
 
-- 最新 Streamable HTTP：https://mcp.m5stack.com/mcp
-- 兼容 SSE：https://mcp.m5stack.com/sse
-通过modelscope连接：https://www.modelscope.cn/mcp/servers/yuyun2000/m5stack-doc-server
+[简体中文 · 接入与部署](#中文接入与部署)
+
+Connect an MCP client to search official M5Stack product documentation, check pinouts
+and APIs, or ask the M5Stack field application engineering (FAE) AI for help.
+Use the hosted service directly or run your own instance.
+
+## Connect a client
+
+Select Streamable HTTP and enter `https://mcp.m5stack.com/mcp`. Existing SSE clients
+can keep `https://mcp.m5stack.com/sse`. The SSE connection supplies its own message
+URL. After connecting, check that your client lists the three tools below.
+
+| Tool | Required input | When to use it |
+| --- | --- | --- |
+| `knowledge_search` | `query` | Look up specifications, wiring, APIs, examples or chip datasheets. |
+| `knowledge_answer` | `question` | Ask for a technical explanation or troubleshooting steps. Allow a minute or more for complex questions. |
+| `knowledge_feedback` | `category`, `feedback` | Send a reproducible issue for human review. A successful response includes `accepted` and `feedback_id`. |
+
+For example, call `knowledge_search` with these arguments to look up a connector.
+
+```json
+{"query": "CoreS3 Port A pinout", "filter_type": "product", "is_chip": false}
+```
+
+Use `product_no_eol` to exclude discontinued products or `program`, `arduino`,
+`uiflow`, `esp-idf` or `esphome` for software. Omit `filter_type` for a broad search.
+Set `is_chip` to `true` for datasheets. Source excerpts keep their original language.
+For queries containing Han characters the server retains Chinese headings. Other
+queries use English headings. Clients should reply in the user's preferred language.
+
+Pages default to a 12,000-character limit. When `has_more` is true and you still need
+evidence, repeat the same request with `offset` set to the returned `next_offset`.
+Each page reruns retrieval. Read `returned_chars` and `total_chars` from
+`structuredContent` instead of counting the pagination notice.
+
+**Privacy.** Search terms, questions and feedback can be logged for service maintenance.
+The service can also record IP addresses and client metadata. Remove credentials,
+customer data and other sensitive information before calling any tool.
+
+## Run locally
+
+Use Python 3.10–3.12 in an isolated environment. Install `requirements.txt`, copy
+`config.example.json` to `config.json` on first setup, then supply your own credentials.
+Keep the private configuration out of Git. Run `python server.py` and check
+`http://127.0.0.1:5058/health`. Use `http://127.0.0.1:5058/mcp` in a local client.
+The server listens on all interfaces by default. Keep the host and origin checks enabled.
+
+## 中文接入与部署
+
+新客户端使用 Streamable HTTP 地址 `https://mcp.m5stack.com/mcp`，已有 SSE 客户端可继续使用
+`https://mcp.m5stack.com/sse`。也可通过 [ModelScope](https://www.modelscope.cn/mcp/servers/yuyun2000/m5stack-doc-server) 连接。
+
+工具说明统一使用英文。含汉字的查询沿用中文检索提示，其余查询使用英文提示。资料原文保留原语言，客户端按用户语言回答。
 
 ## 安装依赖
 
@@ -61,6 +110,18 @@ cp config.example.json config.json
     "pool_connections": 8,
     "pool_maxsize": 16
   },
+  "jev": {
+    "enabled": true,
+    "api_url": "https://api.inferera.com/v1/systemone",
+    "api_key": "your_jev_api_key_here",
+    "model": "jev-latest",
+    "top_k": 3,
+    "connect_timeout": 5,
+    "read_timeout": 30,
+    "max_retries": 1,
+    "pool_connections": 8,
+    "pool_maxsize": 16
+  },
   "cloud_logging": {
     "enabled": true,
     "endpoint": "tls-cn-beijing.volces.com",
@@ -95,15 +156,19 @@ cp config.example.json config.json
 - 请妥善保管你的 API 密钥，不要泄露给他人
 - `config.example.json` 是示例模板，可以安全地提交到代码仓库
 - AI 回答服务也可通过环境变量覆盖：`M5DOC_AI_BASE_URL`、`M5DOC_AI_API_KEY`、`M5DOC_AI_MODEL`
+- JEV 排序可通过 `M5DOC_JEV_ENABLED`、`M5DOC_JEV_API_URL`、`M5DOC_JEV_API_KEY`、`M5DOC_JEV_MODEL`、`M5DOC_JEV_TOP_K`、`M5DOC_JEV_CONNECT_TIMEOUT`、`M5DOC_JEV_READ_TIMEOUT`、`M5DOC_JEV_MAX_RETRIES`、`M5DOC_JEV_POOL_CONNECTIONS`、`M5DOC_JEV_POOL_MAXSIZE` 覆盖；真实 Key 只能放 `config.json` 或环境变量
 - TLS 默认复用 `volcengine.ak/sk`，也可通过部署环境变量覆盖；生产环境推荐使用仅有目标日志主题写权限的专用密钥
 - 示例文件只保留云日志字段名和占位符；真实密钥、Topic 及采集参数仅配置在被 Git 忽略的 `config.json` 或部署环境变量中
 - `trusted_proxies` 默认仅信任本机 Nginx。只有部署了其他反向代理时，才把其明确的 CIDR 加入列表，避免客户端伪造转发 IP
 - `allowed_hosts` 和 `allowed_origins` 是 SDK v2 的传输安全白名单；增加域名或反向代理入口时必须同步更新，禁止在公网关闭校验
+- `knowledge_search` 单次返回默认最多 12,000 字符，可用 `M5DOC_SEARCH_OUTPUT_MAX_CHARS` 调整（限制在 512-50,000）；超过上限时使用 `offset` 分页，并按完整文档块边界切分，不再把普通块从中间截断
+- `/health` 返回 `jev` 的 `enabled`、`configured`、`model`、`top_k` 状态，不返回 API Key 或上游内部地址
 
 ### MCP v2 与兼容端点
 
 - `/mcp` 同时支持 MCP 2026-07-28 `server/discover` 和旧版 `initialize`；新协议请求使用官方规定的 `MCP-Protocol-Version`、`MCP-Method` 与请求 `_meta`。
 - `/mcp` 默认使用 JSON 响应和无会话旧协议模式，普通工具请求可横向扩展，不依赖 `Mcp-Session-Id`。
+- 已配置旧 `/sse` URL 的客户端可直接发送 Streamable HTTP POST，由服务内部转发到 `/mcp`；GET `/sse` 仍使用原来的 SSE 连接。此兼容避免客户端每次连接先收到 405 再回退，Host/Origin 校验和按来源 IP 限流仍然生效。新配置优先使用 `/mcp`。
 - `/sse` 和 `/messages` 保留给旧客户端；SSE 会广播规范的 `/messages/` 地址，服务端也兼容无尾斜杠的 `/messages` 且不会返回 307。SSE 是长连接，多实例部署仍需要粘性路由或共享连接路由能力。
 - 工具成功和失败结果都保留文本 `content`，并额外提供 `structuredContent`；旧客户端继续读取文本，新客户端可直接消费结构化字段。
 - SDK 在 POST 层限制请求体为 4 MiB，并强制校验 Content-Type、Host 和 Origin。
@@ -116,14 +181,18 @@ cp config.example.json config.json
 - 原始查询可能含个人信息，生产环境必须限制 TLS Topic 的访问权限并设置合适的日志保留周期；可用 `M5DOC_LOG_INPUT_MAX_CHARS` 调整单条输入上限。
 - 日志队列满、TLS 超时或云端故障时，业务请求继续执行；`/health` 的 `cloud_logging` 字段会显示队列、丢弃、上传失败和并发状态。
 - 如当地隐私政策不允许保存原始 IP，可设置 `M5DOC_TLS_COLLECT_CLIENT_IP=false`；加盐指纹仍可用于近似去重统计。
-- 未配置 OAuth 时，`/.well-known/oauth-protected-resource*` 的预期 404 探测不会上传，避免无效日志占量；其他异常请求仍正常记录。
+- 未配置 OAuth 时，`/.well-known/oauth-protected-resource*` 的预期 404 探测会保留并标记为 `traffic_class=oauth_discovery`，便于区分客户端探测与真实接口错误；其他异常请求仍正常记录。
 - legacy SSE 的成功 `POST /messages` 只是 JSON-RPC 上行传输确认，不能直接作为工具用量。服务只提取顶层 `method`，按“客户端指纹 + method”每 60 秒最多上传一条 HTTP 样本；`params` 和请求体不会进入该 HTTP 日志。被抑制总数可在 `/health` 的 `cloud_logging.suppressed_transport_logs` 查看。
 - 工具用量以 `mcp_tool_call` 为准，反馈以 `knowledge_feedback` 为准；所有非 2xx `/messages`、未处理异常、限流和工具错误仍逐条记录，不参与采样。
+- HTTP 遥测只从协议请求白名单提取顶层 method、`initialize.clientInfo` 或现代请求 `_meta` 中的客户端名称、版本和协议版本，不上传 params 或完整请求体。SSE 工具日志使用实际消息 POST 的请求元数据，避免沿用建立 SSE 时的 GET 信息。
+- 客户端名称是客户端自报信息，不用于认证或限流；会话关联仅保存在有上限、会过期的内存表中，按会话及指纹关联，不根据相同 IP 猜测 Agent。未上报身份的无会话请求仍只能按 User-Agent 识别 SDK。
+- HTTP 日志保留真实状态，并通过 `traffic_class` 区分 MCP 传输、OAuth/OIDC 发现探测、旧传输协商、其他 404、限流及服务端错误。未启用 OAuth 时，标准发现路径 GET/HEAD 的 404 是正常响应；不伪造认证配置或改成 200。此前忽略的 `oauth-protected-resource` 404 也改为保留并分类，以免丢失诊断依据。`/messages/` 的 404 通常表示 SSE 会话已不存在，客户端应重新建立 SSE 并初始化，不应无限重试旧 session。
 - 可用 `M5DOC_TLS_MESSAGE_LOG_INTERVAL_SECONDS` 调整采样窗口，设为 `0` 可恢复逐条记录；`M5DOC_TLS_MESSAGE_LOG_MAX_KEYS` 控制采样状态的内存上限。
 
 ### 按来源 IP 限流
 
 - `/sse`、`/messages`、`/mcp` 按可信代理解析出的来源 IP 限流，每个 IP 使用完全独立的额度；指纹、查询内容、User-Agent 等字段不参与限流。
+- 带尾斜杠的 `/sse/`、`/messages/`、`/mcp/` 使用同一来源 IP 的额度，避免通过路径变体绕过限流；服务器来源 IP 白名单继续生效。
 - 默认每个来源 IP 每分钟补充 120 个请求额度，最多突发 30 个请求。超过额度返回 HTTP `429` 和 `Retry-After`；`/health` 不限流。
 - `47.113.125.164` 是服务器调用白名单，始终绕过限流且不消耗任何 IP bucket 的额度。
 - 当前 limiter 位于单个 Python 进程内。生产环境保持单 Uvicorn worker；若未来启用多 worker 或多实例，必须先迁移到 Redis 等共享限流存储。
@@ -131,7 +200,9 @@ cp config.example.json config.json
 
 ## MCP 工具
 
-- `knowledge_search`：快速检索 M5Stack 文档和芯片资料，通常 1 秒左右返回原始参考片段；保持原有名称、必填参数和返回行为，兼容老客户端。
+- `knowledge_search`：快速检索 M5Stack 文档和芯片资料，通常 1 秒左右返回原始参考片段；保持原有工具名和必填参数 `query`，兼容老客户端。单次输出默认最多 12,000 字符，避免 UIFlow2 等宽泛查询产生约 110k 字符的超大工具结果。
+  火山知识库的 rerank 已关闭；检索返回的文档块会由 JEV 通过**单次 `choice` 请求**（所有候选作为选项）给出概率，默认保留 top-3 完整段落，并在 `is_chip=true` 时保留 `【芯片文档：来源】` 标记。JEV 未配置或请求失败时回退到本地词法排序，服务不会因 JEV 故障中断。
+  分页优先按完整文档块边界切分，只有单个块超过字符预算时才会拆分该块。首次调用省略 `offset` 或传 `0`；若文本末尾出现分页提示，使用结构化结果里的 `next_offset` 继续取下一页。结构化结果包含 `offset`、`next_offset`、`total_chars`、`returned_chars`、`has_more`。分页会重新执行同一查询，因此客户端应复用完全相同的 `query`、`filter_type` 和 `is_chip`。
 - `knowledge_answer`：将用户问题直接发送到 M5Stack FAE AI，通过 OpenAI 兼容接口返回整理后的专业回复；复杂问题可能耗时 1 分钟以上，客户端需要等待，除非工具返回错误。
 - `knowledge_feedback`：Agent 在资料缺失、内容错误、功能未覆盖、示例损坏或工具异常时主动提交反馈；反馈会以 `manual_review=true`、`priority=high` 写入云日志并返回 `feedback_id`，供 M5Stack 人工评估和补充。
 
@@ -178,7 +249,7 @@ python server.py
 协议回归和基础测试：
 
 ```bash
-python3 -m py_compile server.py rag.py ai_answer.py cloud_logging.py rate_limit.py mcp_config.py
+python3 -m py_compile server.py rag.py ai_answer.py cloud_logging.py rate_limit.py mcp_config.py jev_ranker.py
 python3 -m unittest discover -s tests -v
 ```
 

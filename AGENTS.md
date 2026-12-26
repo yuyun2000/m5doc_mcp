@@ -8,7 +8,7 @@
 
 这是一个 M5Stack 官方文档 MCP 服务端项目。服务主要向 MCP 客户端暴露三类知识工具：
 
-- `knowledge_search`：原有快速检索工具，通过火山引擎知识库检索 M5Stack 产品、编程、芯片资料，并返回参考文本片段。必须保持名称、必填参数和向后兼容行为，兼容老客户端调用。
+- `knowledge_search`：原有快速检索工具，通过火山引擎知识库检索 M5Stack 产品、编程、芯片资料，并返回不超过服务端字符上限的参考文本分页。必须保持名称、必填参数和向后兼容行为，兼容老客户端调用；默认上限 12,000 字符，可用可选 `offset` 继续取下一页。
 - `knowledge_answer`：新增专业回答工具，通过 OpenAI 兼容接口调用 M5Stack FAE AI，将用户问题整理成可直接使用的专业回复。该工具可能耗时 1 分钟甚至更久，客户端应等待结果；如果需要低延迟原文片段，使用 `knowledge_search`。
 - `knowledge_feedback`：反馈工具，供 Agent 主动提交知识缺失、内容错误、功能未覆盖、示例损坏或工具 bug；反馈必须重点上传云日志并进入人工评估流程。
 
@@ -22,7 +22,8 @@
 ## 关键文件
 
 - `server.py`：MCP Server、工具 schema、工具调用分发、Starlette 路由与 Uvicorn 启动入口。
-- `rag.py`：火山引擎知识库请求签名、检索、过滤与结果拼装逻辑，用于 `knowledge_search`。
+- `rag.py`：火山引擎知识库请求签名、检索、过滤与结果拼装逻辑，用于 `knowledge_search`；火山自带 rerank 明确关闭。
+- `jev_ranker.py`：JEV System One 单次 `choice` 请求、候选块概率排序、top-k 选择、超时/重试/连接池与安全错误处理。
 - `ai_answer.py`：OpenAI 兼容接口客户端、AI 回答服务配置读取、超时/重试/连接池与返回解析逻辑，用于 `knowledge_answer`。
 - `cloud_logging.py`：火山引擎 TLS 异步批量上传、HTTP/MCP 遥测、可信代理 IP 解析、加盐指纹与日志脱敏。
 - `rate_limit.py`：按可信代理解析出的来源 IP 独立限流，并为服务器来源 IP 提供白名单绕过。
@@ -35,10 +36,11 @@
 
 ## 配置项
 
-`config.json` 包含五个主要配置段：
+`config.json` 包含六个主要配置段：
 
 - `volcengine`：火山引擎知识库凭据和检索连接参数，包括 `ak`、`sk`、`knowledge_base_domain`、`request_timeout`、`connect_timeout`、`read_timeout`、`max_retries`、连接池和知识库名称等。
 - `openai_compatible`：AI 回答服务配置，包括 `base_url`、`api_key`、`model`、`chat_completions_path`、`connect_timeout`、`read_timeout`、`max_retries` 和连接池参数。
+- `jev`：知识检索排序配置，包括 `enabled`、`api_url`、`api_key`、`model`、`top_k`、连接/读取超时、重试和连接池参数。真实 Key 只允许保存在被忽略的 `config.json` 或环境变量中。
 - `cloud_logging`：TLS 日志服务配置；示例文件可保留字段名和安全占位符，真实配置仅允许保存在被忽略的 `config.json` 或部署环境变量中。专用密钥优先，缺省时复用 `volcengine.ak/sk`，日志主题和密钥真实值不得写入 tracked 文件。
 - `rate_limit`：来源 IP 限流配置，包括每分钟请求数、突发额度、白名单、最大跟踪 IP 数和闲置 bucket TTL。`47.113.125.164` 必须保留在白名单中。
 - `mcp_server`：MCP v2 的 JSON 响应、无会话 HTTP、请求体上限及 Host/Origin 白名单。公网不得关闭传输安全校验。
@@ -53,6 +55,18 @@ AI 回答服务可用环境变量覆盖配置：
 - `M5DOC_AI_MAX_RETRIES`
 - `M5DOC_AI_POOL_CONNECTIONS`
 - `M5DOC_AI_POOL_MAXSIZE`
+
+JEV 检索排序可用环境变量覆盖：
+- `M5DOC_JEV_ENABLED`
+- `M5DOC_JEV_API_URL`
+- `M5DOC_JEV_API_KEY`
+- `M5DOC_JEV_MODEL`
+- `M5DOC_JEV_TOP_K`
+- `M5DOC_JEV_CONNECT_TIMEOUT`
+- `M5DOC_JEV_READ_TIMEOUT`
+- `M5DOC_JEV_MAX_RETRIES`
+- `M5DOC_JEV_POOL_CONNECTIONS`
+- `M5DOC_JEV_POOL_MAXSIZE`
 
 TLS 云日志配置可使用环境变量覆盖：
 - `M5DOC_TLS_ENABLED`
@@ -134,7 +148,7 @@ curl http://127.0.0.1:5058/health
 基础语法校验：
 
 ```bash
-python -m py_compile server.py rag.py ai_answer.py cloud_logging.py rate_limit.py
+python -m py_compile server.py rag.py ai_answer.py cloud_logging.py rate_limit.py jev_ranker.py
 ```
 
 ## 编码规范
@@ -143,6 +157,9 @@ python -m py_compile server.py rag.py ai_answer.py cloud_logging.py rate_limit.p
 - MCP 协议层固定使用官方 `mcp==2.0.0` 的 `MCPServer`；`/mcp` 同时兼容现代 `server/discover` 和旧 `initialize`，`/sse`、`/messages` 保持兼容。
 - 保持源码、文档与日志文本为 UTF-8；不要引入乱码内容。
 - 修改 MCP 工具时，必须保持 `knowledge_search` 的名称、必填参数和向后兼容行为，除非明确要求破坏性变更。
+- `knowledge_search` 的返回文本必须在服务端做硬上限，不能只依赖客户端截断；超限时通过 `offset` / `next_offset` 分页，并在结构化结果中返回 `total_chars`、`returned_chars` 和 `has_more`。默认上限由 `M5DOC_SEARCH_OUTPUT_MAX_CHARS` 控制。分页必须优先按完整文档块边界切分，只有单个块本身超过预算时才允许拆分该块。
+- 火山知识库自带 rerank 必须关闭；`knowledge_search` 默认通过 JEV 单次 `choice` 请求给全部候选块输出概率，按概率保留 top-k（默认 3）完整块。`is_chip=true` 时芯片文档必须与主文档一起参与 JEV 排序并标明来源；JEV 未配置或请求失败时回退本地词法排序，不得让服务直接失败。
+- JEV 每次搜索最多发送一个 HTTP 请求，不得按候选块并发多次请求；请求必须保留连接/读取超时、重试和连接池控制，禁止把 JEV API Key、候选正文或上游错误正文写入日志。
 - 新增正式 MCP 工具时优先使用 `knowledge_*` 命名，使工具族语义一致；不要为未上线的新工具保留多余旧别名。
 - 修改 `filter_type`、检索逻辑或配置项时，同步更新 `server.py` 的工具 schema、`rag.py` 的映射逻辑、`config.example.json` 与 README。
 - 修改 `knowledge_answer`、OpenAI 兼容接口或 AI 配置项时，同步更新 `server.py` 的工具 schema、`ai_answer.py`、`config.example.json` 与 README。
@@ -171,7 +188,7 @@ python -m py_compile server.py rag.py ai_answer.py cloud_logging.py rate_limit.p
 完成代码修改后，至少执行：
 
 ```bash
-python -m py_compile server.py rag.py ai_answer.py cloud_logging.py rate_limit.py mcp_config.py
+python -m py_compile server.py rag.py ai_answer.py cloud_logging.py rate_limit.py mcp_config.py jev_ranker.py
 python -m unittest discover -s tests -v
 ```
 

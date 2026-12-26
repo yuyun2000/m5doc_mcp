@@ -14,6 +14,9 @@ from cloud_logging import (
     RequestTelemetryMiddleware,
     _credential_setting,
     _jsonrpc_method_from_body,
+    _jsonrpc_metadata_from_body,
+    _MCPClientRegistry,
+    classify_http_traffic,
     redact_log_message,
     request_metadata_from_scope,
     resolve_client_ip_from_scope,
@@ -194,6 +197,40 @@ class CloudLoggingTests(unittest.TestCase):
 
         self.assertEqual(_jsonrpc_method_from_body(body, True, False), "invalid")
 
+    def test_metadata_allowlist_redacts_identity_and_ignores_arguments(self):
+        body = json.dumps({
+            "method": "tools/call",
+            "params": {
+                "_meta": {"io.modelcontextprotocol/clientInfo": {"name": "client api_key=secret-value", "version": "1.0"}},
+                "arguments": {"question": "private-question", "clientInfo": {"name": "fake-agent"}},
+            },
+        }).encode()
+        metadata = _jsonrpc_metadata_from_body(body, True, False)
+        self.assertIn("<redacted>", metadata["mcp_client_name"])
+        self.assertNotIn("secret-value", repr(metadata))
+        self.assertNotIn("private-question", repr(metadata))
+        self.assertNotIn("fake-agent", repr(metadata))
+        self.assertEqual(_jsonrpc_metadata_from_body(body, True, True), {})
+
+    def test_session_registry_is_bounded_expires_and_separates_clients(self):
+        registry = _MCPClientRegistry(max_keys=1, ttl=10)
+        with patch("cloud_logging.time.monotonic", return_value=0):
+            registry.put(("session1", "fp1"), {"mcp_client_name": "Cursor"})
+            self.assertEqual(registry.get(("session1", "fp2")), {})
+            self.assertEqual(registry.get(("session1", "fp1"))["mcp_client_name"], "Cursor")
+            registry.put(("session2", "fp2"), {"mcp_client_name": "Codex"})
+            self.assertEqual(registry.get(("session1", "fp1")), {})
+        with patch("cloud_logging.time.monotonic", return_value=11):
+            self.assertEqual(registry.get(("session2", "fp2")), {})
+
+    def test_only_exact_read_discovery_404_is_expected(self):
+        for path in ("/.well-known/oauth-authorization-server/sse", "/sse/.well-known/openid-configuration", "/mcp/.well-known/oauth-protected-resource"):
+            self.assertEqual(classify_http_traffic("GET", path, 404), "oauth_discovery")
+            self.assertEqual(classify_http_traffic("POST", path, 404), "not_found")
+            self.assertEqual(classify_http_traffic("GET", path, 500), "server_error")
+        self.assertEqual(classify_http_traffic("POST", "/messages/", 404), "not_found")
+        self.assertEqual(classify_http_traffic("GET", "/.well-known/oauth-protected-resource/unknown", 404), "not_found")
+
 
 class RequestTelemetryTests(unittest.IsolatedAsyncioTestCase):
     @staticmethod
@@ -297,7 +334,7 @@ class RequestTelemetryTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(logger.status()["suppressed_transport_logs"], 0)
 
-    async def test_expected_oauth_discovery_404_is_not_uploaded(self):
+    async def test_expected_oauth_discovery_404_is_preserved_and_classified(self):
         logger = AsyncCloudLogger(make_config(enabled=False))
         emitted = []
         logger.emit = lambda event, **fields: emitted.append((event, fields)) or True
@@ -325,7 +362,48 @@ class RequestTelemetryTests(unittest.IsolatedAsyncioTestCase):
 
         await middleware(scope, receive, send)
 
-        self.assertEqual(emitted, [])
+        self.assertEqual(len(emitted), 1)
+        self.assertEqual(emitted[0][1]["status_code"], 404)
+        self.assertEqual(emitted[0][1]["traffic_class"], "oauth_discovery")
+
+    async def test_legacy_session_identity_follows_initialize_without_ip_guessing(self):
+        logger = AsyncCloudLogger(make_config(enabled=False, message_log_interval_seconds=0))
+        emitted = []
+        logger.emit = lambda event, **fields: emitted.append((event, fields)) or True
+        status = 202
+
+        async def downstream(scope, receive, send):
+            await receive()
+            self.assertIsNotNone(scope["state"]["m5doc_request_metadata"])
+            await send({"type": "http.response.start", "status": status, "headers": []})
+            await send({"type": "http.response.body", "body": b"Accepted"})
+
+        middleware = RequestTelemetryMiddleware(downstream, logger)
+
+        async def request(payload, session="1" * 32):
+            scope = {**self._message_scope(), "query_string": f"session_id={session}".encode()}
+
+            async def receive():
+                return {"type": "http.request", "body": json.dumps(payload).encode()}
+
+            async def send(_message):
+                pass
+
+            await middleware(scope, receive, send)
+            return emitted[-1][1]
+
+        initialized = await request({"method": "initialize", "params": {"clientInfo": {"name": "Cursor", "version": "3"}}})
+        cached = await request({"method": "tools/list"})
+        other_session = await request({"method": "tools/list"}, session="2" * 32)
+        self.assertEqual(initialized["mcp_client_name"], "Cursor")
+        self.assertEqual(cached["mcp_client_name"], "Cursor")
+        self.assertEqual(cached["client_identity_source"], "mcp_session")
+        self.assertNotIn("mcp_client_name", other_session)
+        status = 404
+        await request({"method": "initialize", "params": {"clientInfo": {"name": "Rejected"}}}, session="3" * 32)
+        status = 202
+        rejected = await request({"method": "tools/list"}, session="3" * 32)
+        self.assertNotIn("mcp_client_name", rejected)
 
 
 class ToolConcurrencyTests(unittest.IsolatedAsyncioTestCase):

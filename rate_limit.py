@@ -16,7 +16,7 @@ from starlette.responses import JSONResponse
 
 
 DEFAULT_WHITELIST_IPS = ("47.113.125.164",)
-MCP_PATHS = frozenset({"/sse", "/messages", "/mcp"})
+MCP_PATHS = frozenset({"/sse", "/sse/", "/messages", "/messages/", "/mcp", "/mcp/"})
 
 
 def _load_config_section() -> dict[str, Any]:

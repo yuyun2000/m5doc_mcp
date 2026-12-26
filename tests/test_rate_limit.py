@@ -46,6 +46,27 @@ class PerIpRateLimiterTests(unittest.TestCase):
 
 
 class RateLimitMiddlewareTests(unittest.IsolatedAsyncioTestCase):
+    async def test_slash_transport_variants_share_the_same_source_ip_bucket(self):
+        limiter = PerIpRateLimiter(make_config(burst=1), clock=lambda: 0)
+
+        async def downstream(scope, receive, send):
+            await send({"type": "http.response.start", "status": 204, "headers": []})
+            await send({"type": "http.response.body", "body": b""})
+
+        middleware = PerIpRateLimitMiddleware(downstream, limiter, client_ip_getter=lambda _scope: "198.51.100.40")
+
+        async def receive():
+            return {"type": "http.request", "body": b""}
+
+        for index, path in enumerate(("/mcp", "/mcp/", "/sse", "/sse/", "/messages", "/messages/")):
+            messages = []
+
+            async def send(message):
+                messages.append(message)
+
+            await middleware({"type": "http", "method": "POST", "path": path}, receive, send)
+            self.assertEqual(messages[0]["status"], 204 if index == 0 else 429, path)
+
     async def test_mcp_request_returns_429_after_ip_exhausts_burst(self):
         limiter = PerIpRateLimiter(make_config(burst=1))
         blocked_events = []

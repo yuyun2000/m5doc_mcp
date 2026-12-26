@@ -26,6 +26,18 @@
         "pool_connections": 8,
         "pool_maxsize": 16
     },
+    "jev": {
+        "enabled": true,
+        "api_url": "https://api.inferera.com/v1/systemone",
+        "api_key": "your_jev_api_key_here",
+        "model": "jev-latest",
+        "top_k": 3,
+        "connect_timeout": 5,
+        "read_timeout": 30,
+        "max_retries": 1,
+        "pool_connections": 8,
+        "pool_maxsize": 16
+    },
     "cloud_logging": {
         "enabled": true,
         "endpoint": "tls-cn-beijing.volces.com",

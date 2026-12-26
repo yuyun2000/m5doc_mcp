@@ -1,5 +1,6 @@
 import json
 import unittest
+from unittest.mock import patch
 
 import httpx2
 
@@ -7,6 +8,33 @@ import server
 
 
 class MCPV2ProtocolTests(unittest.IsolatedAsyncioTestCase):
+    async def _assert_post_sse_alias_preserves_security_and_logs_identity(self, client):
+        headers = {"Accept": "application/json, text/event-stream", "MCP-Protocol-Version": "2026-07-28", "MCP-Method": "tools/call", "MCP-Name": "knowledge_search", "User-Agent": "node"}
+        payload = {
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {
+                "name": "knowledge_search", "arguments": {"query": "public smoke question"},
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientInfo": {"name": "Cursor", "version": "3.0"},
+                    "io.modelcontextprotocol/clientCapabilities": {},
+                },
+            },
+        }
+        with patch.object(server, "retrieve_knowledge_text", return_value="official result"), patch.object(server.cloud_logger, "emit", return_value=True) as emit:
+            response = await client.post("/sse", json=payload, headers=headers)
+            events = {call.args[0]: call.kwargs for call in emit.call_args_list if call.args}
+        denied_host = await client.post("/sse", json=payload, headers={**headers, "Host": "evil.example"})
+        denied_origin = await client.post("/sse", json=payload, headers={**headers, "Origin": "https://evil.example"})
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(response.json()["result"]["isError"])
+        self.assertEqual(denied_host.status_code, 421)
+        self.assertEqual(denied_origin.status_code, 403)
+        for event in ("http_request", "mcp_tool_call"):
+            self.assertEqual(events[event]["mcp_client_name"], "Cursor")
+            self.assertEqual(events[event]["http_path"], "/sse")
+        self.assertNotIn("public smoke question", repr(events["http_request"]))
+
     async def test_modern_discover_legacy_initialize_and_transport_security(self):
         transport = httpx2.ASGITransport(app=server.app)
         base_headers = {
@@ -52,6 +80,7 @@ class MCPV2ProtocolTests(unittest.IsolatedAsyncioTestCase):
                 base_url="https://mcp.m5stack.com",
             ) as client,
         ):
+            await self._assert_post_sse_alias_preserves_security_and_logs_identity(client)
             modern = await client.post("/mcp", json=modern_body, headers=modern_headers)
             legacy = await client.post("/mcp", json=legacy_body, headers=base_headers)
             modern_list = await client.post(

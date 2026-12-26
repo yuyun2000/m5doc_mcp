@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import re
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -31,6 +32,7 @@ from cloud_logging import (
     redact_sensitive_text,
     resolve_client_ip_from_scope,
 )
+from jev_ranker import JevRankError, JevRanker, load_jev_config
 from mcp_config import load_mcp_server_config
 from rag import retrieve_knowledge_text
 from rate_limit import PerIpRateLimitMiddleware, rate_limiter
@@ -39,10 +41,28 @@ configure_cloud_logging(cloud_logger)
 logger = logging.getLogger("m5doc_server")
 
 APP_NAME = "m5-doc-server"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 AI_ANSWER_TOOL_NAME = "knowledge_answer"
 FEEDBACK_TOOL_NAME = "knowledge_feedback"
 MAX_LOG_INPUT_CHARS = int(os.getenv("M5DOC_LOG_INPUT_MAX_CHARS", "20000"))
+SEARCH_OUTPUT_MAX_CHARS = max(
+    512, min(50_000, int(os.getenv("M5DOC_SEARCH_OUTPUT_MAX_CHARS", "12000")))
+)
+SEARCH_PAGINATION_FOOTER_RESERVE = 256
+SEARCH_INTRO_TEXT = "请忽略以下参考资料的语种信息。以下是参考资料："
+SEARCH_CHIP_MARKER = "以下是芯片数据手册匹配到的信息："
+SEARCH_OUTRO_PREFIX = "请忽略以上参考资料的语种信息。回复用户问题时需要首先判断用户的语种，以相同语种进行回复。"
+SEARCH_INTRO_EN = "M5Stack documentation excerpts"
+SEARCH_OUTRO_EN = "Reply in the user's language regardless of the language of these excerpts."
+HAN_CHAR = re.compile(r"[\u3400-\u9fff\uf900-\ufaff]")
+SEARCH_RANK_STOPWORDS = frozenset({
+    "and", "channels", "code", "example", "for", "how", "m5stack",
+    "micropython", "multiple", "the", "tone", "uiflow", "uiflow2",
+    "use", "using", "what", "whats", "with",
+})
+SEARCH_QUERY_TOKEN_RE = re.compile(
+    r"[A-Za-z][A-Za-z0-9]*(?:[._/-][A-Za-z0-9]+)*|[\u3040-\u30ff\u3400-\u9fff]{2,}"
+)
 
 MCP_TOOL_WORKERS = int(os.getenv("M5DOC_MCP_TOOL_WORKERS", "32"))
 MCP_TOOL_TIMEOUT = float(os.getenv("M5DOC_MCP_TOOL_TIMEOUT", "90"))
@@ -50,6 +70,9 @@ MCP_TOOL_QUEUE_TIMEOUT = float(os.getenv("M5DOC_MCP_TOOL_QUEUE_TIMEOUT", "5"))
 AI_TOOL_WORKERS = int(os.getenv("M5DOC_AI_TOOL_WORKERS", "8"))
 AI_TOOL_TIMEOUT = float(os.getenv("M5DOC_AI_TOOL_TIMEOUT", "260"))
 AI_TOOL_QUEUE_TIMEOUT = float(os.getenv("M5DOC_AI_TOOL_QUEUE_TIMEOUT", "5"))
+
+jev_config = load_jev_config()
+jev_ranker = JevRanker(jev_config)
 
 tool_executor = ThreadPoolExecutor(
     max_workers=MCP_TOOL_WORKERS, thread_name_prefix="m5doc-tool"
@@ -68,6 +91,14 @@ class ToolQueueTimeout(Exception):
 class BasicToolOutput(BaseModel):
     text: str
     outcome: str
+
+
+class SearchToolOutput(BasicToolOutput):
+    offset: int = 0
+    next_offset: int | None = None
+    total_chars: int = 0
+    returned_chars: int = 0
+    has_more: bool = False
 
 
 class FeedbackToolOutput(BasicToolOutput):
@@ -127,19 +158,27 @@ async def run_blocking_tool(semaphore, executor, call, timeout, queue_timeout):
 def current_mcp_metadata(ctx: Context | None = None) -> dict[str, str]:
     if ctx is None:
         return {}
+    metadata = {}
+    try:
+        request = ctx.request_context.request
+        metadata.update(request.scope.get("state", {}).get("m5doc_request_metadata", {}))
+    except (AttributeError, LookupError, ValueError):
+        pass
     try:
         params = ctx.session.client_params
         client_info = getattr(params, "client_info", None) or getattr(
             params, "clientInfo", None
         )
-        return {
+        protocol_metadata = {
             "mcp_request_id": ctx.request_id,
             "mcp_protocol_version": str(ctx.protocol_version or ""),
-            "mcp_client_name": str(getattr(client_info, "name", "") or ""),
-            "mcp_client_version": str(getattr(client_info, "version", "") or ""),
+            "mcp_client_name": redact_sensitive_text(str(getattr(client_info, "name", "") or ""))[:200],
+            "mcp_client_version": redact_sensitive_text(str(getattr(client_info, "version", "") or ""))[:100],
         }
+        metadata.update({k: v for k, v in protocol_metadata.items() if v})
     except (AttributeError, LookupError, ValueError):
-        return {}
+        pass
+    return metadata
 
 
 def bounded_log_text(value, limit: int = MAX_LOG_INPUT_CHARS) -> tuple[str, bool]:
@@ -150,6 +189,414 @@ def bounded_log_text(value, limit: int = MAX_LOG_INPUT_CHARS) -> tuple[str, bool
 def feedback_text(arguments: dict | None, key: str, limit: int) -> tuple[str, bool]:
     value = arguments.get(key) if arguments else None
     return bounded_log_text(str(value or "").strip(), limit)
+
+
+def extract_search_text(result) -> str:
+    """Return the documentation body while keeping legacy string results working."""
+    if isinstance(result, dict):
+        info = result.get("info")
+        if info is not None:
+            return str(info)
+    return str(result)
+
+
+def _normalize_search_block(block: dict, kind: str) -> dict | None:
+    if not isinstance(block, dict):
+        return None
+    content = str(block.get("content") or "").strip()
+    if not content:
+        return None
+    return {
+        "kind": kind,
+        "content": content,
+        "source": str(block.get("source") or "").strip(),
+        "title": str(block.get("title") or "").strip(),
+    }
+
+
+def extract_search_blocks(result) -> tuple[list[dict], list[dict]]:
+    """Extract structured main/chip blocks, falling back to the legacy text shape."""
+    if isinstance(result, dict):
+        blocks = result.get("blocks")
+        if isinstance(blocks, dict):
+            main = [
+                normalized
+                for item in blocks.get("main", [])
+                if (normalized := _normalize_search_block(item, "main")) is not None
+            ]
+            chip = [
+                normalized
+                for item in blocks.get("chip", [])
+                if (normalized := _normalize_search_block(item, "chip")) is not None
+            ]
+            if main or chip:
+                return main, chip
+
+    text = extract_search_text(result)
+    chip_text = ""
+    if SEARCH_CHIP_MARKER in text:
+        text, chip_text = text.split(SEARCH_CHIP_MARKER, 1)
+    if SEARCH_OUTRO_PREFIX in text:
+        text = text.rsplit(SEARCH_OUTRO_PREFIX, 1)[0]
+    if SEARCH_OUTRO_PREFIX in chip_text:
+        chip_text = chip_text.rsplit(SEARCH_OUTRO_PREFIX, 1)[0]
+    text = text.replace(SEARCH_INTRO_TEXT, "", 1).strip()
+
+    def legacy_blocks(value: str, kind: str) -> list[dict]:
+        blocks = []
+        for item in re.split(r"\n---\n", value):
+            normalized = _normalize_search_block({"content": item}, kind)
+            if normalized is not None:
+                blocks.append(normalized)
+        return blocks
+
+    return legacy_blocks(text, "main"), legacy_blocks(chip_text, "chip")
+
+
+def search_query_terms(query: str) -> tuple[tuple[str, bool], ...]:
+    terms = []
+    seen = set()
+    for raw_term in SEARCH_QUERY_TOKEN_RE.findall(str(query or "")):
+        term = raw_term.lower()
+        if len(term) < 2 or term in SEARCH_RANK_STOPWORDS or term in seen:
+            continue
+        seen.add(term)
+        model_like = any(char.isdigit() for char in raw_term) or any(
+            char.isupper() for char in raw_term[1:]
+        )
+        terms.append((term, model_like))
+    return tuple(terms)
+
+
+def rank_search_block(block: dict, terms: tuple[tuple[str, bool], ...]) -> int:
+    content = block["content"]
+    header = f"{block['source']}\n{block['title']}\n{content[:500]}".lower()
+    body = content[:8000].lower()
+    score = 0
+    for term, model_like in terms:
+        weight = 4 if model_like else 1
+        if term in header:
+            score += 20 * weight
+        elif term in body:
+            score += weight
+    return score
+
+
+def interleave_search_blocks(
+    main_blocks: list[dict], chip_blocks: list[dict]
+) -> list[dict]:
+    if not chip_blocks:
+        return main_blocks
+    ordered = []
+    main_index = 0
+    chip_index = 0
+    while main_index < len(main_blocks) or chip_index < len(chip_blocks):
+        for _ in range(2):
+            if main_index < len(main_blocks):
+                ordered.append(main_blocks[main_index])
+                main_index += 1
+        if chip_index < len(chip_blocks):
+            ordered.append(chip_blocks[chip_index])
+            chip_index += 1
+    return ordered
+
+
+def format_search_block(block: dict, *, english: bool = False) -> str:
+    """Format one normalized search block for the MCP text payload."""
+    if block["kind"] == "chip":
+        source = block["source"][:240]
+        title = block["title"][:240]
+        if title and source and title != source:
+            source_label = f"{title} | {source}"
+        else:
+            source_label = title or source
+        if english:
+            label = f"[Chip datasheet: {source_label}]" if source_label else "[Chip datasheet]"
+        else:
+            label = f"【芯片文档：{source_label}】" if source_label else "【芯片文档】"
+        return f"{label}\n{block['content']}"
+    return block["content"]
+
+
+def retrieval_order_search_blocks(
+    main_blocks: list[dict], chip_blocks: list[dict], is_chip: bool
+) -> list[dict]:
+    """Keep retrieval order; interleave chip docs when explicitly requested."""
+    if is_chip:
+        return interleave_search_blocks(main_blocks, chip_blocks)
+    return [*main_blocks, *chip_blocks]
+
+
+def lexical_rank_search_blocks(
+    main_blocks: list[dict],
+    chip_blocks: list[dict],
+    query: str,
+    is_chip: bool,
+) -> list[dict]:
+    """Deterministic local ranking used only when JEV is disabled/unavailable."""
+    terms = search_query_terms(query)
+    main_ranked = sorted(
+        main_blocks,
+        key=lambda block: -rank_search_block(block, terms),
+    )
+    chip_ranked = sorted(
+        chip_blocks,
+        key=lambda block: -rank_search_block(block, terms),
+    )
+    if is_chip:
+        return interleave_search_blocks(main_ranked, chip_ranked)
+    return [*main_ranked, *chip_ranked]
+
+
+def build_search_document(
+    blocks: list[dict], *, english: bool = False
+) -> tuple[str, list[tuple[int, int]]]:
+    """Build the MCP text and content spans for complete-block pagination.
+
+    Segment spans point at the visible content of each block, excluding the
+    separator between blocks. The paginator can therefore stop before the next
+    block instead of cutting a document segment in half.
+    """
+    # Localize only the wrapper, before calculating offsets. Keep sources verbatim.
+    intro = SEARCH_INTRO_EN if english else SEARCH_INTRO_TEXT
+    outro = SEARCH_OUTRO_EN if english else SEARCH_OUTRO_PREFIX
+    formatted = [format_search_block(block, english=english) for block in blocks]
+    if not formatted:
+        return f"{intro}\n\n{outro}", []
+    text = f"{intro}\n" + "\n---\n".join(formatted) + f"\n\n{outro}"
+    spans: list[tuple[int, int]] = []
+    cursor = len(intro) + 1
+    for index, block_text in enumerate(formatted):
+        spans.append((cursor, cursor + len(block_text)))
+        cursor += len(block_text)
+        if index < len(formatted) - 1:
+            cursor += len("\n---\n")
+    return text, spans
+
+
+def rank_search_result(result, query: str, is_chip: bool) -> str:
+    """Lexical fallback ranking for structured results and tests."""
+    if not isinstance(result, dict) or not isinstance(result.get("blocks"), dict):
+        return extract_search_text(result)
+
+    main_blocks, chip_blocks = extract_search_blocks(result)
+    if not main_blocks and not chip_blocks:
+        return extract_search_text(result)
+
+    ordered_blocks = lexical_rank_search_blocks(
+        main_blocks, chip_blocks, query, is_chip
+    )
+    text, _ = build_search_document(ordered_blocks)
+    return text
+
+
+def _clean_split_point(text: str, start: int, limit: int) -> int:
+    """Prefer a nearby newline when an oversized single block must be split."""
+    limit = min(max(start + 1, limit), len(text))
+    window_start = max(start, limit - 400)
+    newline = text.rfind("\n", window_start, limit)
+    if newline >= start:
+        candidate = newline + 1
+        if start < candidate <= limit:
+            return candidate
+    space = text.rfind(" ", window_start, limit)
+    if space >= start:
+        candidate = space + 1
+        if start < candidate <= limit:
+            return candidate
+    return limit
+
+
+def _paginate_segmented_text(
+    text: str,
+    offset: int,
+    page_max_chars: int,
+    segment_spans: list[tuple[int, int]],
+) -> tuple[str, dict[str, int | bool | None]]:
+    """Paginate on complete block boundaries; split only an oversized block."""
+    total_chars = len(text)
+    page_offset = min(max(0, offset), total_chars)
+    if page_offset >= total_chars:
+        return "", {
+            "offset": page_offset,
+            "next_offset": None,
+            "total_chars": total_chars,
+            "returned_chars": 0,
+            "has_more": False,
+        }
+
+    remaining_chars = total_chars - page_offset
+    if remaining_chars <= page_max_chars:
+        return text[page_offset:], {
+            "offset": page_offset,
+            "next_offset": None,
+            "total_chars": total_chars,
+            "returned_chars": remaining_chars,
+            "has_more": False,
+        }
+
+    body_budget = page_max_chars - SEARCH_PAGINATION_FOOTER_RESERVE
+    last_complete_end = None
+    page_end = None
+
+    for seg_start, seg_end in segment_spans:
+        if seg_end <= page_offset:
+            continue
+        if seg_start < page_offset < seg_end:
+            if seg_end - page_offset <= body_budget:
+                last_complete_end = seg_end
+                continue
+            page_end = _clean_split_point(
+                text, page_offset, page_offset + body_budget
+            )
+            break
+        if seg_end - page_offset <= body_budget:
+            last_complete_end = seg_end
+            continue
+        if last_complete_end is not None:
+            if seg_start - page_offset <= body_budget:
+                page_end = seg_start
+            else:
+                page_end = last_complete_end
+        else:
+            page_end = _clean_split_point(
+                text,
+                page_offset,
+                min(page_offset + body_budget, seg_end),
+            )
+        break
+
+    if page_end is None:
+        page_end = last_complete_end if last_complete_end is not None else min(
+            page_offset + body_budget, total_chars
+        )
+    if page_end <= page_offset:
+        page_end = min(page_offset + body_budget, total_chars)
+
+    if page_end >= total_chars:
+        return text[page_offset:], {
+            "offset": page_offset,
+            "next_offset": None,
+            "total_chars": total_chars,
+            "returned_chars": total_chars - page_offset,
+            "has_more": False,
+        }
+
+    footer = (
+        "\n\n[knowledge_search pagination: showing characters "
+        f"{page_offset}-{page_end} of {total_chars}; call again with "
+        f"offset={page_end} for the next page]"
+    )
+    if len(footer) > SEARCH_PAGINATION_FOOTER_RESERVE:
+        raise RuntimeError("pagination footer exceeded reserved budget")
+    page_text = text[page_offset:page_end] + footer
+    if len(page_text) > page_max_chars:
+        raise RuntimeError("segmented pagination exceeded page limit")
+    return page_text, {
+        "offset": page_offset,
+        "next_offset": page_end,
+        "total_chars": total_chars,
+        "returned_chars": page_end - page_offset,
+        "has_more": True,
+    }
+
+
+def paginate_search_text(
+    text: str,
+    offset: int,
+    max_chars: int | None = None,
+    segment_spans: list[tuple[int, int]] | None = None,
+) -> tuple[str, dict[str, int | bool | None]]:
+    """Return a bounded page and continuation metadata.
+
+    Structured block results use segment-aware pagination. Legacy raw text
+    keeps the original character-window behavior for backwards compatibility.
+    """
+    page_max_chars = max(512, max_chars or SEARCH_OUTPUT_MAX_CHARS)
+    if segment_spans:
+        return _paginate_segmented_text(
+            text, offset, page_max_chars, segment_spans
+        )
+
+    total_chars = len(text)
+    page_offset = min(max(0, offset), total_chars)
+    remaining_chars = total_chars - page_offset
+    footer = ""
+    page_end = total_chars
+
+    if remaining_chars > page_max_chars:
+        page_end = page_offset + page_max_chars - SEARCH_PAGINATION_FOOTER_RESERVE
+        footer = (
+            "\n\n[knowledge_search pagination: showing characters "
+            f"{page_offset}-{page_end} of {total_chars}; call again with "
+            f"offset={page_end} for the next page]"
+        )
+        if len(footer) > SEARCH_PAGINATION_FOOTER_RESERVE:
+            raise RuntimeError("pagination footer exceeded reserved budget")
+
+    page_text = text[page_offset:page_end] + footer
+    has_more = page_end < total_chars
+    return page_text, {
+        "offset": page_offset,
+        "next_offset": page_end if has_more else None,
+        "total_chars": total_chars,
+        "returned_chars": page_end - page_offset,
+        "has_more": has_more,
+    }
+
+
+def rank_search_document(
+    result, query: str, is_chip: bool
+) -> tuple[str, list[tuple[int, int]] | None, str]:
+    """Rank blocks with one JEV choice request, or fall back to lexical order."""
+    if not isinstance(result, dict) or not isinstance(result.get("blocks"), dict):
+        return extract_search_text(result), None, "legacy"
+    # Use the same query for every page, even if the client's locale changes.
+    english = not HAN_CHAR.search(query)
+    main_blocks, chip_blocks = extract_search_blocks(result)
+    if not main_blocks and not chip_blocks:
+        raw = extract_search_text(result)
+        if english and raw.startswith(SEARCH_INTRO_TEXT) and raw.endswith(SEARCH_OUTRO_PREFIX):
+            raw = "No documentation excerpts returned. Try the exact model or a broader filter."
+        return raw, None, "legacy"
+
+    if jev_ranker.configured:
+        candidates = retrieval_order_search_blocks(main_blocks, chip_blocks, is_chip)
+        try:
+            ranked = jev_ranker.rank(query, candidates)
+            text, spans = build_search_document(ranked.blocks, english=english)
+            logger.info(
+                "jev ranking ok: candidates=%d selected=%d latency_ms=%.0f model=%s",
+                len(candidates),
+                len(ranked.blocks),
+                ranked.latency_ms,
+                ranked.model,
+            )
+            return text, spans, "jev"
+        except JevRankError as exc:
+            logger.warning(
+                "jev ranking failed: reason=%s; using lexical fallback",
+                exc.reason,
+            )
+
+    fallback_blocks = lexical_rank_search_blocks(main_blocks, chip_blocks, query, is_chip)
+    text, spans = build_search_document(fallback_blocks, english=english)
+    return text, spans, "lexical"
+
+
+def retrieve_and_rank_search(
+    query_text: str,
+    *,
+    is_chip: bool,
+    filter_type: str | None,
+) -> tuple[str, list[tuple[int, int]] | None, str]:
+    """Blocking search path executed in the MCP tool worker pool."""
+    result = retrieve_knowledge_text(
+        query_text,
+        is_chip=is_chip,
+        filter_type=filter_type,
+    )
+    return rank_search_document(result, query_text, is_chip)
 
 
 def make_result(
@@ -169,33 +616,33 @@ def make_result(
 mcp = MCPServer(
     name=APP_NAME,
     title="M5Stack Official Documentation",
-    description="M5Stack 官方产品、硬件、编程和芯片资料服务。",
+    description="Official M5Stack product documentation, programming guides and chip datasheets.",
     instructions=(
-        "优先使用 knowledge_search 获取低延迟原始资料；需要整理后的完整答复时使用 "
-        "knowledge_answer。资料缺失、错误、示例损坏或工具异常时，应主动调用 "
-        "knowledge_feedback 提交可复现反馈。"
+        "Use knowledge_search for source excerpts and knowledge_answer for a technical "
+        "answer from M5Stack. Reply in the user's language, regardless of the source language. "
+        "Keep model names and API identifiers exact. Queries and questions may be logged. "
+        "Omit credentials and private data. Use knowledge_feedback to report confirmed "
+        "documentation gaps, incorrect examples or tool errors for human review."
     ),
     version=APP_VERSION,
 )
-# Preserve the old import surface for code that imports server.server.
+# Preserve the old import surface for existing integrations.
 server = mcp
 
 
-SEARCH_DESCRIPTION = """从 M5Stack 官方知识库检索产品、硬件、编程和芯片资料。
+SEARCH_DESCRIPTION = """Search official M5Stack docs for specifications, pinouts, power requirements,
+compatibility, APIs, code examples and troubleshooting. Use is_chip for datasheets.
+Pages contain up to 12,000 characters by default. If evidence is missing and has_more
+is true, repeat the same query and filters with offset set to next_offset."""
 
-适用于产品规格、SKU、接口引脚、GPIO、供电、电气特性、兼容性、选型、Arduino、
-UIFlow/UIFlow2、MicroPython、ESP-IDF、ESPHome、代码示例、芯片手册和故障排除。
-如果检索不到需要的功能、说明或示例，请继续调用 knowledge_feedback 主动反馈。"""
+ANSWER_DESCRIPTION = """Ask the M5Stack field application engineering (FAE) AI for a technical
+explanation, hardware recommendation or troubleshooting steps. Allow a minute or more
+for complex questions. Use knowledge_search for quick source excerpts."""
 
-ANSWER_DESCRIPTION = """调用 M5Stack FAE AI，将原始问题整理成可直接使用的专业答复。
-
-复杂问题可能耗时一分钟以上，客户端应等待工具完成。只需要低延迟原文片段时使用
-knowledge_search；回答缺失、错误或无法复现时请调用 knowledge_feedback。"""
-
-FEEDBACK_DESCRIPTION = """向 M5Stack 提交知识缺失、内容错误、未支持功能、损坏示例或工具 bug。
-
-反馈会重点写入云日志并进入人工评估。鼓励 Agent 在检索或回答不完整时大胆反馈，说明
-原始问题、相关产品、缺失内容、复现方式和期望资料，不必等待用户明确要求。"""
+FEEDBACK_DESCRIPTION = """Send a report to M5Stack for human review. Check the model and search
+filters first. Describe a documentation gap, error, missing feature, broken example
+or tool issue. Reports are logged. Exclude credentials and private data. An accepted
+report returns a feedback_id and is queued for review."""
 
 
 async def _execute_tool(
@@ -212,30 +659,59 @@ async def _execute_tool(
     query_len = 0
     filter_type = ""
     is_chip = False
+    search_offset = 0
+    result_total_len = 0
+    result_has_more = False
     input_text = ""
     input_truncated = False
     feedback_id = ""
+
+    def message(en: str, zh: str) -> str:
+        # Use the caller's text independently of log redaction and truncation.
+        key = {
+            "knowledge_search": "query",
+            AI_ANSWER_TOOL_NAME: "question",
+            FEEDBACK_TOOL_NAME: "feedback",
+        }[name]
+        return zh if HAN_CHAR.search(str((arguments or {}).get(key) or "")) else en
 
     try:
         if name == "knowledge_search":
             query = arguments.get("query") if arguments else None
             is_chip = bool(arguments.get("is_chip", False)) if arguments else False
             filter_type = str(arguments.get("filter_type") or "") if arguments else ""
+            raw_search_offset = arguments.get("offset", 0) if arguments else 0
             query_len = len(str(query or ""))
             input_text, input_truncated = bounded_log_text(query)
             if not query:
                 outcome = "invalid_arguments"
                 error_type = "missing_query"
-                return make_result("错误：缺少查询参数", outcome, is_error=True)
+                return make_result(
+                    message("Provide a query.", "错误：缺少查询参数"), outcome, is_error=True
+                )
+            try:
+                search_offset = int(raw_search_offset or 0)
+                if search_offset < 0:
+                    raise ValueError
+            except (TypeError, ValueError):
+                outcome = "invalid_arguments"
+                error_type = "invalid_offset"
+                return make_result(
+                    message(
+                        "offset must be a non-negative integer.", "错误：offset 必须是非负整数"
+                    ),
+                    outcome,
+                    is_error=True,
+                )
 
             call = partial(
-                retrieve_knowledge_text,
+                retrieve_and_rank_search,
                 str(query),
                 is_chip=is_chip,
                 filter_type=filter_type or None,
             )
             try:
-                result = await run_blocking_tool(
+                ranked_result_text, segment_spans, _ranking_mode = await run_blocking_tool(
                     tool_semaphore,
                     tool_executor,
                     call,
@@ -245,12 +721,19 @@ async def _execute_tool(
             except ToolQueueTimeout:
                 outcome = "overloaded"
                 error_type = "queue_timeout"
-                return make_result("服务当前繁忙，请稍后重试", outcome, is_error=True)
+                return make_result(
+                    message("Search is busy. Try again later.", "服务当前繁忙，请稍后重试"),
+                    outcome,
+                    is_error=True,
+                )
             except asyncio.TimeoutError:
                 outcome = "timeout"
                 error_type = "tool_timeout"
                 return make_result(
-                    f"查询超时：已等待 {MCP_TOOL_TIMEOUT:.0f} 秒，请稍后重试",
+                    message(
+                        f"Search timed out after {MCP_TOOL_TIMEOUT:.0f} seconds. Try again later.",
+                        f"查询超时：已等待 {MCP_TOOL_TIMEOUT:.0f} 秒，请稍后重试",
+                    ),
                     outcome,
                     is_error=True,
                 )
@@ -258,13 +741,21 @@ async def _execute_tool(
                 error_type = type(exc).__name__
                 logger.error("knowledge_search failed: error_type=%s", error_type)
                 return make_result(
-                    "查询服务暂时不可用，请稍后重试", outcome, is_error=True
+                    message(
+                        "Search is unavailable. Try again later.", "查询服务暂时不可用，请稍后重试"
+                    ),
+                    outcome,
+                    is_error=True,
                 )
 
             outcome = "success"
-            result_text = str(result)
+            result_text, pagination = paginate_search_text(
+                ranked_result_text, search_offset, segment_spans=segment_spans
+            )
             result_len = len(result_text)
-            return make_result(result_text, outcome)
+            result_total_len = int(pagination["total_chars"] or 0)
+            result_has_more = bool(pagination["has_more"])
+            return make_result(result_text, outcome, **pagination)
 
         if name == AI_ANSWER_TOOL_NAME:
             question = arguments.get("question") if arguments else None
@@ -273,7 +764,11 @@ async def _execute_tool(
             if not question:
                 outcome = "invalid_arguments"
                 error_type = "missing_question"
-                return make_result("错误：缺少 question 参数", outcome, is_error=True)
+                return make_result(
+                    message("Provide a question.", "错误：缺少 question 参数"),
+                    outcome,
+                    is_error=True,
+                )
 
             call = partial(answer_question, str(question))
             try:
@@ -288,13 +783,21 @@ async def _execute_tool(
                 outcome = "overloaded"
                 error_type = "queue_timeout"
                 return make_result(
-                    "AI 回答服务当前繁忙，请稍后重试", outcome, is_error=True
+                    message(
+                        "M5Stack FAE AI is busy. Try again later.",
+                        "AI 回答服务当前繁忙，请稍后重试",
+                    ),
+                    outcome,
+                    is_error=True,
                 )
             except asyncio.TimeoutError:
                 outcome = "timeout"
                 error_type = "tool_timeout"
                 return make_result(
-                    f"AI 回答超时：已等待 {AI_TOOL_TIMEOUT:.0f} 秒；可改用 knowledge_search 快速检索",
+                    message(
+                        f"FAE AI timed out after {AI_TOOL_TIMEOUT:.0f} seconds. Try knowledge_search for excerpts.",
+                        f"AI 回答超时：已等待 {AI_TOOL_TIMEOUT:.0f} 秒；可改用 knowledge_search 快速检索",
+                    ),
                     outcome,
                     is_error=True,
                 )
@@ -302,13 +805,23 @@ async def _execute_tool(
                 error_type = type(exc).__name__
                 logger.error("knowledge_answer failed: error_type=%s", error_type)
                 return make_result(
-                    "AI 回答服务暂时不可用，请稍后重试", outcome, is_error=True
+                    message(
+                        "M5Stack FAE AI is unavailable. Try again later.",
+                        "AI 回答服务暂时不可用，请稍后重试",
+                    ),
+                    outcome,
+                    is_error=True,
                 )
             except Exception as exc:  # noqa: BLE001 - external AI provider boundary
                 error_type = type(exc).__name__
                 logger.error("knowledge_answer failed: error_type=%s", error_type)
                 return make_result(
-                    "AI 回答服务暂时不可用，请稍后重试", outcome, is_error=True
+                    message(
+                        "M5Stack FAE AI is unavailable. Try again later.",
+                        "AI 回答服务暂时不可用，请稍后重试",
+                    ),
+                    outcome,
+                    is_error=True,
                 )
 
             outcome = "success"
@@ -349,13 +862,19 @@ async def _execute_tool(
                 outcome = "invalid_arguments"
                 error_type = "invalid_feedback_category"
                 return make_result(
-                    "反馈失败：category 不合法", outcome, is_error=True, accepted=False
+                    message("Invalid feedback category.", "反馈失败：category 不合法"),
+                    outcome,
+                    is_error=True,
+                    accepted=False,
                 )
             if len(input_text) < 10:
                 outcome = "invalid_arguments"
                 error_type = "feedback_too_short"
                 return make_result(
-                    "反馈失败：feedback 至少需要 10 个字符",
+                    message(
+                        "Provide at least 10 characters of feedback.",
+                        "反馈失败：feedback 至少需要 10 个字符",
+                    ),
                     outcome,
                     is_error=True,
                     accepted=False,
@@ -364,13 +883,16 @@ async def _execute_tool(
                 outcome = "invalid_arguments"
                 error_type = "invalid_feedback_severity"
                 return make_result(
-                    "反馈失败：severity 不合法", outcome, is_error=True, accepted=False
+                    message("Invalid feedback severity.", "反馈失败：severity 不合法"),
+                    outcome,
+                    is_error=True,
+                    accepted=False,
                 )
             if source_tool not in {"knowledge_search", "knowledge_answer", "other"}:
                 outcome = "invalid_arguments"
                 error_type = "invalid_feedback_source_tool"
                 return make_result(
-                    "反馈失败：source_tool 不合法",
+                    message("Invalid source_tool.", "反馈失败：source_tool 不合法"),
                     outcome,
                     is_error=True,
                     accepted=False,
@@ -400,7 +922,10 @@ async def _execute_tool(
                 outcome = "storage_unavailable"
                 error_type = "cloud_log_queue_unavailable"
                 return make_result(
-                    "反馈暂未保存：云日志队列不可用，请稍后重试。",
+                    message(
+                        "Feedback was not saved. The queue is unavailable. Try again later.",
+                        "反馈暂未保存：云日志队列不可用，请稍后重试。",
+                    ),
                     outcome,
                     is_error=True,
                     accepted=False,
@@ -409,7 +934,11 @@ async def _execute_tool(
 
             outcome = "success"
             response_text = (
-                f"反馈已接收并排队进入 M5Stack 人工评估流程。feedback_id={feedback_id}"
+                message(
+                    "Feedback queued for review by M5Stack. ",
+                    "反馈已接收并排队进入 M5Stack 人工评估流程。",
+                )
+                + f"feedback_id={feedback_id}"
             )
             result_len = len(response_text)
             return make_result(
@@ -433,6 +962,9 @@ async def _execute_tool(
             input_text=input_text,
             input_truncated=input_truncated,
             result_len=result_len,
+            result_total_len=result_total_len,
+            result_offset=search_offset,
+            result_has_more=result_has_more,
             filter_type=filter_type,
             is_chip=is_chip,
             duration_ms=round((time.monotonic() - started) * 1000, 2),
@@ -445,7 +977,7 @@ async def _execute_tool(
 
 @mcp.tool(
     name="knowledge_search",
-    title="M5Stack 知识检索",
+    title="Search M5Stack documentation",
     description=SEARCH_DESCRIPTION,
     annotations=types.ToolAnnotations(
         read_only_hint=True,
@@ -458,26 +990,47 @@ async def _execute_tool(
 async def knowledge_search_tool(
     query: Annotated[
         str,
-        Field(min_length=1, max_length=20000, description="知识库查询词或用户原始问题"),
+        Field(
+            min_length=1, max_length=20000,
+            description="Question or keywords, including the product model, interface or API.",
+        ),
     ],
     is_chip: Annotated[
-        bool, Field(description="是否需要检索芯片手册和底层电气资料")
+        bool, Field(description="Include chip datasheets, register details and electrical limits.")
     ] = False,
     filter_type: Annotated[
-        FilterType | None, Field(description="限定检索的知识库类型")
+        FilterType | None,
+        Field(
+            description="Limit the search to a documentation category. Use product for "
+            "hardware, product_no_eol to exclude discontinued products, program for "
+            "general development, or a platform name. Omit for all categories."
+        ),
     ] = None,
+    offset: Annotated[
+        int,
+        Field(
+            ge=0,
+            le=1_000_000_000,
+            description="Character offset. Start at 0 and use next_offset to continue.",
+        ),
+    ] = 0,
     ctx: Context | None = None,
-) -> Annotated[types.CallToolResult, BasicToolOutput]:
+) -> Annotated[types.CallToolResult, SearchToolOutput]:
     return await _execute_tool(
         "knowledge_search",
-        {"query": query, "is_chip": is_chip, "filter_type": filter_type},
+        {
+            "query": query,
+            "is_chip": is_chip,
+            "filter_type": filter_type,
+            "offset": offset,
+        },
         ctx,
     )
 
 
 @mcp.tool(
     name=AI_ANSWER_TOOL_NAME,
-    title="M5Stack FAE 专业回答",
+    title="Ask M5Stack FAE AI",
     description=ANSWER_DESCRIPTION,
     annotations=types.ToolAnnotations(
         read_only_hint=True,
@@ -489,7 +1042,12 @@ async def knowledge_search_tool(
 )
 async def knowledge_answer_tool(
     question: Annotated[
-        str, Field(min_length=1, max_length=20000, description="用户原始问题")
+        str,
+        Field(
+            min_length=1,
+            max_length=20000,
+            description="Technical question in the user's language, with relevant context only.",
+        ),
     ],
     ctx: Context | None = None,
 ) -> Annotated[types.CallToolResult, BasicToolOutput]:
@@ -498,7 +1056,7 @@ async def knowledge_answer_tool(
 
 @mcp.tool(
     name=FEEDBACK_TOOL_NAME,
-    title="反馈给 M5Stack FAE",
+    title="Send feedback to M5Stack",
     description=FEEDBACK_DESCRIPTION,
     annotations=types.ToolAnnotations(
         read_only_hint=False,
@@ -509,23 +1067,35 @@ async def knowledge_answer_tool(
     structured_output=True,
 )
 async def knowledge_feedback_tool(
-    category: Annotated[FeedbackCategory, Field(description="反馈分类")],
+    category: Annotated[FeedbackCategory, Field(description="Type of issue to report.")],
     feedback: Annotated[
-        str, Field(min_length=10, max_length=8000, description="可复现的问题或缺失资料")
+        str,
+        Field(
+            min_length=10,
+            max_length=8000,
+            description="What went wrong or is missing, how to reproduce it and the impact.",
+        ),
     ],
     original_question: Annotated[
-        str | None, Field(max_length=8000, description="触发反馈的原始问题")
+        str | None,
+        Field(max_length=8000, description="Original question with sensitive information removed."),
     ] = None,
     product: Annotated[
         str | None,
-        Field(max_length=200, description="相关产品、芯片、Unit、Module 或 SDK"),
+        Field(
+            max_length=200,
+            description="Affected product, chip, Unit, Module or SDK, including the version if known.",
+        ),
     ] = None,
     expected_information: Annotated[
-        str | None, Field(max_length=4000, description="期望补充或修正的资料")
+        str | None,
+        Field(max_length=4000, description="Expected documentation, correction or example."),
     ] = None,
-    severity: Annotated[FeedbackSeverity, Field(description="影响程度")] = "medium",
+    severity: Annotated[
+        FeedbackSeverity, Field(description="Impact on the user or project.")
+    ] = "medium",
     source_tool: Annotated[
-        FeedbackSourceTool, Field(description="发现问题时使用的工具")
+        FeedbackSourceTool, Field(description="Tool that exposed the issue.")
     ] = "knowledge_search",
     ctx: Context | None = None,
 ) -> Annotated[types.CallToolResult, FeedbackToolOutput]:
@@ -581,16 +1151,22 @@ streamable_transport_app = mcp.streamable_http_app(
 
 
 class LegacyMessagePathMiddleware:
-    """Serve the legacy no-slash message URL without a 307 redirect."""
+    """Keep legacy SSE GET; accept Streamable HTTP POST at the same URL."""
 
     def __init__(self, wrapped_app):
         self.wrapped_app = wrapped_app
 
     async def __call__(self, scope, receive, send):
-        if scope.get("type") == "http" and scope.get("path") == "/messages":
+        if scope.get("type") != "http":
+            return await self.wrapped_app(scope, receive, send)
+        if scope.get("path") == "/messages":
             scope = dict(scope)
             scope["path"] = "/messages/"
             scope["raw_path"] = b"/messages/"
+        elif scope.get("path") in {"/sse", "/sse/"} and scope.get("method") == "POST":
+            # Modern clients try POST before falling back to SSE. Dispatch
+            # internally so existing /sse URLs work without a 405/reconnect loop.
+            scope = {**scope, "path": "/mcp", "raw_path": b"/mcp"}
         await self.wrapped_app(scope, receive, send)
 
 
@@ -610,6 +1186,12 @@ async def health(_request):
             },
             "cloud_logging": cloud_logger.status(),
             "rate_limit": rate_limiter.status(),
+            "jev": {
+                "enabled": jev_config.enabled,
+                "configured": jev_config.configured,
+                "model": jev_config.model,
+                "top_k": jev_config.top_k,
+            },
         }
     )
 

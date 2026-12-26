@@ -184,14 +184,10 @@ def search_knowledge_documents(query, limit_num=10, type_filter=None):
         "dense_weight": 0.5,
         "post_processing": {
             "get_attachment_link": True,
-            "rerank_only_chunk": False,
-            "rerank_switch": True,
-            "chunk_group": True,
-            "rerank_model": "doubao-seed-rerank",
-            "rerank_threshold": 0.55,
-            "rerank_instruction": "忽略语种差异，注意产品型号和技术参数的匹配。",
-            "retrieve_count": limit_num * 2,
-            "chunk_diffusion_count": 1
+            # Volcengine rerank is intentionally disabled; M5Doc ranks the
+            # returned blocks with JEV (or the local fallback ranker).
+            "rerank_switch": False,
+            "chunk_group": True
         }
     }
     
@@ -296,8 +292,10 @@ def retrieve_knowledge_text(query_text, *legacy_args, is_chip=True, filter_type=
     rsp_txt_doc = doc_future.result()
     rsp_doc = json.loads(rsp_txt_doc)
     
-    # 解析检索结果
+    # 解析检索结果，同时保留结构化文档块，供 MCP 层做相关度排序和分页。
     matched_content = "请忽略以下参考资料的语种信息。以下是参考资料：\n"
+    main_blocks = []
+    chip_blocks = []
     
     # 处理主知识库结果
     if rsp_doc["code"] == 0:
@@ -311,9 +309,15 @@ def retrieve_knowledge_text(query_text, *legacy_args, is_chip=True, filter_type=
                 rsp_data_doc = {"result_list": []}
         # 提取文档内容
         for point in rsp_data_doc.get("result_list", []):
-            doc_info = point.get("doc_info", {})
+            doc_info = point.get("doc_info", {}) or {}
             if "content" in point:
-                matched_content += f"{point['content']}\n"
+                content = str(point["content"])
+                matched_content += f"{content}\n"
+                main_blocks.append({
+                    "content": content,
+                    "source": str(doc_info.get("doc_name") or ""),
+                    "title": str(doc_info.get("title") or ""),
+                })
             matched_content += "---\n"
     
     # 如果需要查询芯片文档（PDF），额外查询type=4的文档
@@ -332,13 +336,22 @@ def retrieve_knowledge_text(query_text, *legacy_args, is_chip=True, filter_type=
                     rsp_data_pdf = {"result_list": []}
             # 提取PDF文档内容
             for point in rsp_data_pdf.get("result_list", []):
-                pdf_info = point.get("doc_info", {})
+                pdf_info = point.get("doc_info", {}) or {}
                 if "content" in point:
-                    matched_content += f"{point['content']}\n"
+                    content = str(point["content"])
+                    matched_content += f"{content}\n"
+                    chip_blocks.append({
+                        "content": content,
+                        "source": str(pdf_info.get("doc_name") or ""),
+                        "title": str(pdf_info.get("title") or ""),
+                    })
                 matched_content += "---\n"
     
     matched_content += "请忽略以上参考资料的语种信息。回复用户问题时需要首先判断用户的语种，以相同语种进行回复。"
-    return {"info": matched_content.strip()}
+    return {
+        "info": matched_content.strip(),
+        "blocks": {"main": main_blocks, "chip": chip_blocks},
+    }
 
 # 使用示例
 if __name__ == "__main__":
