@@ -9,6 +9,7 @@ import os
 import re
 import time
 import uuid
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from typing import Annotated, Literal
@@ -34,7 +35,7 @@ from cloud_logging import (
 )
 from jev_ranker import JevRankError, JevRanker, load_jev_config
 from mcp_config import load_mcp_server_config
-from rag import retrieve_knowledge_text
+from rag import order_product_ties, retrieve_knowledge_text
 from rate_limit import PerIpRateLimitMiddleware, rate_limiter
 
 configure_cloud_logging(cloud_logger)
@@ -335,10 +336,11 @@ def lexical_rank_search_blocks(
 ) -> list[dict]:
     """Deterministic local ranking used only when JEV is disabled/unavailable."""
     terms = search_query_terms(query)
-    main_ranked = sorted(
-        main_blocks,
-        key=lambda block: -rank_search_block(block, terms),
+    scored = sorted(
+        ((rank_search_block(block, terms), block) for block in main_blocks),
+        key=lambda pair: -pair[0],
     )
+    main_ranked = order_product_ties(query, scored)
     chip_ranked = sorted(
         chip_blocks,
         key=lambda block: -rank_search_block(block, terms),
@@ -349,7 +351,7 @@ def lexical_rank_search_blocks(
 
 
 def build_search_document(
-    blocks: list[dict], *, english: bool = False
+    blocks: list[dict], *, english: bool = False, unavailable_source: str = ""
 ) -> tuple[str, list[tuple[int, int]]]:
     """Build the MCP text and content spans for complete-block pagination.
 
@@ -359,6 +361,16 @@ def build_search_document(
     """
     # Localize only the wrapper, before calculating offsets. Keep sources verbatim.
     intro = SEARCH_INTRO_EN if english else SEARCH_INTRO_TEXT
+    if unavailable_source == "main":
+        intro += (
+            "\nMain documentation unavailable. Please retry."
+            if english else "\n主知识库暂不可用，请稍后重试。"
+        )
+    elif unavailable_source == "chip":
+        intro += (
+            "\nChip datasheets unavailable. Please retry."
+            if english else "\n芯片资料暂不可用，请稍后重试。"
+        )
     outro = SEARCH_OUTRO_EN if english else SEARCH_OUTRO_PREFIX
     formatted = [format_search_block(block, english=english) for block in blocks]
     if not formatted:
@@ -405,6 +417,14 @@ def _clean_split_point(text: str, start: int, limit: int) -> int:
         if start < candidate <= limit:
             return candidate
     return limit
+
+
+def _pagination_footer(start: int, end: int, total: int) -> str:
+    return (
+        "\n\n[knowledge_search pagination: showing characters "
+        f"{start}-{end} of {total}; call again with "
+        f"offset={end} for the next page]"
+    )
 
 
 def _paginate_segmented_text(
@@ -458,6 +478,12 @@ def _paginate_segmented_text(
                 page_end = seg_start
             else:
                 page_end = last_complete_end
+        elif seg_end - seg_start <= body_budget:
+            # Only the heading or separator put this block over budget. Use
+            # spare footer space if possible, otherwise defer the whole block.
+            footer = _pagination_footer(page_offset, seg_end, total_chars)
+            fits = seg_end - page_offset + len(footer) <= page_max_chars
+            page_end = seg_end if fits else seg_start
         else:
             page_end = _clean_split_point(
                 text,
@@ -482,11 +508,7 @@ def _paginate_segmented_text(
             "has_more": False,
         }
 
-    footer = (
-        "\n\n[knowledge_search pagination: showing characters "
-        f"{page_offset}-{page_end} of {total_chars}; call again with "
-        f"offset={page_end} for the next page]"
-    )
+    footer = _pagination_footer(page_offset, page_end, total_chars)
     if len(footer) > SEARCH_PAGINATION_FOOTER_RESERVE:
         raise RuntimeError("pagination footer exceeded reserved budget")
     page_text = text[page_offset:page_end] + footer
@@ -526,11 +548,7 @@ def paginate_search_text(
 
     if remaining_chars > page_max_chars:
         page_end = page_offset + page_max_chars - SEARCH_PAGINATION_FOOTER_RESERVE
-        footer = (
-            "\n\n[knowledge_search pagination: showing characters "
-            f"{page_offset}-{page_end} of {total_chars}; call again with "
-            f"offset={page_end} for the next page]"
-        )
+        footer = _pagination_footer(page_offset, page_end, total_chars)
         if len(footer) > SEARCH_PAGINATION_FOOTER_RESERVE:
             raise RuntimeError("pagination footer exceeded reserved budget")
 
@@ -545,6 +563,37 @@ def paginate_search_text(
     }
 
 
+class _SearchContinuations:
+    """Check recent multi-source offsets on the event loop, keeping only process-local hashes."""
+
+    def __init__(self, limit: int = 4096, ttl: float = 300):
+        self.limit = limit
+        self.ttl = ttl
+        self.pages: OrderedDict[tuple[int, int], tuple[float, int]] = OrderedDict()
+
+    def check(self, key: int, offset: int, next_offset: int | None, text: str) -> bool:
+        now = time.monotonic()
+        while self.pages and next(iter(self.pages.values()))[0] <= now:
+            self.pages.popitem(last=False)
+
+        # An arbitrary character offset is still valid for legacy callers.
+        # Only reject a known continuation when the underlying document changed.
+        revision = hash(text)
+        previous = self.pages.get((key, offset))
+        if previous is not None and previous[1] != revision:
+            return False
+        if next_offset is not None:
+            cursor = (key, next_offset)
+            self.pages[cursor] = (now + self.ttl, revision)
+            self.pages.move_to_end(cursor)
+            if len(self.pages) > self.limit:
+                self.pages.popitem(last=False)
+        return True
+
+
+_search_continuations = _SearchContinuations()
+
+
 def rank_search_document(
     result, query: str, is_chip: bool
 ) -> tuple[str, list[tuple[int, int]] | None, str]:
@@ -556,15 +605,21 @@ def rank_search_document(
     main_blocks, chip_blocks = extract_search_blocks(result)
     if not main_blocks and not chip_blocks:
         raw = extract_search_text(result)
-        if english and raw.startswith(SEARCH_INTRO_TEXT) and raw.endswith(SEARCH_OUTRO_PREFIX):
-            raw = "No documentation excerpts returned. Try the exact model or a broader filter."
+        if raw.startswith(SEARCH_INTRO_TEXT) and raw.endswith(SEARCH_OUTRO_PREFIX):
+            raw = (
+                "No documentation excerpts returned. Try the exact model or a broader filter."
+                if english else "未匹配到参考片段，请尝试完整型号或放宽检索范围。"
+            )
         return raw, None, "legacy"
 
+    missing = result.get("unavailable_source", "")
     if jev_ranker.configured:
         candidates = retrieval_order_search_blocks(main_blocks, chip_blocks, is_chip)
         try:
             ranked = jev_ranker.rank(query, candidates)
-            text, spans = build_search_document(ranked.blocks, english=english)
+            text, spans = build_search_document(
+                ranked.blocks, english=english, unavailable_source=missing
+            )
             logger.info(
                 "jev ranking ok: candidates=%d selected=%d latency_ms=%.0f model=%s",
                 len(candidates),
@@ -580,7 +635,9 @@ def rank_search_document(
             )
 
     fallback_blocks = lexical_rank_search_blocks(main_blocks, chip_blocks, query, is_chip)
-    text, spans = build_search_document(fallback_blocks, english=english)
+    text, spans = build_search_document(
+        fallback_blocks, english=english, unavailable_source=missing
+    )
     return text, spans, "lexical"
 
 
@@ -748,10 +805,28 @@ async def _execute_tool(
                     is_error=True,
                 )
 
-            outcome = "success"
             result_text, pagination = paginate_search_text(
                 ranked_result_text, search_offset, segment_spans=segment_spans
             )
+            if is_chip and (search_offset or pagination["has_more"]):
+                # Legacy SSE supplies the session on the message POST. For
+                # stateless HTTP, scope identical searches by client when known.
+                metadata = {**request_metadata, **current_mcp_metadata(ctx)}
+                scope = metadata.get("mcp_session_id") or metadata.get("client_ip", "")
+                key = hash((scope, str(query), filter_type))
+                if not _search_continuations.check(
+                    key, search_offset, pagination["next_offset"], ranked_result_text
+                ):
+                    error_type = "search_results_changed"
+                    return make_result(
+                        message(
+                            "Search results changed. Restart the search with offset=0.",
+                            "检索结果已变化，请从 offset=0 重新检索。",
+                        ),
+                        outcome,
+                        is_error=True,
+                    )
+            outcome = "success"
             result_len = len(result_text)
             result_total_len = int(pagination["total_chars"] or 0)
             result_has_more = bool(pagination["has_more"])
@@ -992,7 +1067,7 @@ async def knowledge_search_tool(
         str,
         Field(
             min_length=1, max_length=20000,
-            description="Question or keywords, including the product model, interface or API.",
+            description="Question or keywords, including the exact model, SKU, interface or API identifier.",
         ),
     ],
     is_chip: Annotated[

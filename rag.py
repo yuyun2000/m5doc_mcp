@@ -5,6 +5,7 @@ import os
 import logging
 import time
 import threading
+import unicodedata
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 from requests.adapters import HTTPAdapter
@@ -49,6 +50,7 @@ PROJECT = _config['project']
 REGION = _config['region']
 SERVICE = _config['service']
 DEFAULT_RESULT_LIMIT = 10
+PRODUCT_TIEBREAK = _config.get("product_tiebreak", True)
 
 
 def create_http_session():
@@ -224,6 +226,109 @@ def search_knowledge_documents(query, limit_num=10, type_filter=None):
         )
         raise
 
+
+def _normalize_label(text):
+    return unicodedata.normalize("NFKC", text).casefold().strip().replace("\u2010", "-")
+
+
+def _product_labels(content):
+    """只识别产品片段的开头两行，不从正文、标题或附件推断所属产品。"""
+    lines = content[:360].split("\n", 2)
+    if len(lines) < 2 or len(lines[0]) > 100 or len(lines[1]) > 256:
+        return None
+    if not re.fullmatch(
+        r"(?:文档属性|document type)\s*:\s*(?:产品信息|product(?: information)?)",
+        _normalize_label(lines[0]),
+    ):
+        return None
+    field, _, value = _normalize_label(lines[1]).partition(":")
+    if field.strip() not in ("产品名", "产品名称", "product name"):
+        return None
+    parts = re.split(r"\(\s*sku\s*:\s*", value, maxsplit=1)
+    name = parts[0].strip()
+    if not name:
+        return None
+    labels = [name]
+    if len(parts) == 2:
+        labels.extend(s.strip() for s in re.split(r"[/,、;]", parts[1].rstrip(")")))
+    return tuple(labels)
+
+
+def order_product_ties(query, ranked):
+    """Only reorder tied product slots in a lexical result. Never adjust JEV scores."""
+    query = _normalize_label(query)
+    result = [block for _, block in ranked]
+    if not PRODUCT_TIEBREAK or re.search(
+        r"比较|对比|区别|差异|\b(?:vs|versus|compare|difference)\b", query
+    ):
+        return result
+    products_by_label = {}
+    groups = {}
+    for i, (score, block) in enumerate(ranked):
+        labels = _product_labels(block["content"])
+        if not labels:
+            continue
+        groups.setdefault(score, []).append((i, labels))
+        for label in labels:
+            if len(label) >= 3:
+                products_by_label.setdefault(label, set()).add(labels)
+    if not products_by_label:
+        return result
+
+    # Match the longest label at each position. A separate mention of the
+    # shorter model still counts, as does a SKU shared by several products.
+    alternatives = "|".join(
+        re.escape(label) for label in sorted(products_by_label, key=len, reverse=True)
+    )
+    pattern = rf"(?<![a-z0-9_-])(?:{alternatives})(?![a-z0-9_+-]|\.[0-9])"
+    matches = set()
+    for match in re.finditer(pattern, query):
+        matches.update(products_by_label[match.group()])
+        if len(matches) > 1:
+            return result
+    if len(matches) == 1:
+        for group in groups.values():
+            ordered = sorted(group, key=lambda row: row[1] not in matches)
+            for (slot, _), (source, _) in zip(group, ordered):
+                result[slot] = ranked[source][1]
+    return result
+
+
+def _source_blocks(future):
+    """空列表表示检索成功但没有命中，None 表示该来源不可用。"""
+    try:
+        response = json.loads(future.result())
+        if response["code"] != 0:
+            raise ValueError("knowledge search failed")
+        data = response["data"]
+        if isinstance(data, str):
+            data = json.loads(data)
+        points = data["result_list"]
+        if not isinstance(points, list) or not all(isinstance(p, dict) for p in points):
+            raise ValueError("invalid result list")
+    except (requests.RequestException, ValueError, KeyError, TypeError) as exc:
+        logger.error("knowledge results unavailable: error_type=%s", type(exc).__name__)
+        return None
+
+    # 两个来源分别处理。只合并整条记录完全相同的重复项，保留不同附件或出处。
+    unique = []
+    for point in points:
+        text = point.get("content")
+        if isinstance(text, str) and text.strip() and point not in unique:
+            unique.append(point)
+    blocks = []
+    for point in unique:
+        meta = point.get("doc_info")
+        if not isinstance(meta, dict):
+            meta = {}
+        blocks.append({
+            "content": point["content"],
+            "source": str(meta.get("doc_name") or ""),
+            "title": str(meta.get("title") or ""),
+        })
+    return blocks
+
+
 def retrieve_knowledge_text(query_text, *legacy_args, is_chip=True, filter_type=None, **legacy_kwargs):
     """
     将输入文本与知识库进行匹配，返回匹配到的纯文本内容
@@ -282,76 +387,35 @@ def retrieve_knowledge_text(query_text, *legacy_args, is_chip=True, filter_type=
     )
 
     # 调用知识库检索（查询type=1,2,3的文档）
-    cleaned_query_text = re.sub(r'm5stack', '', query_text, flags=re.IGNORECASE).strip()
+    cleaned_query_text = re.sub(r"^m5stack\s+", "", query_text.strip(), flags=re.IGNORECASE)
     doc_future = internal_executor.submit(search_knowledge_documents, cleaned_query_text, limit_num, type_filter)
     pdf_future = None
     if is_chip:
         pdf_filter = create_type_filter([4])
         pdf_future = internal_executor.submit(search_knowledge_documents, query_text, 10, pdf_filter)
 
-    rsp_txt_doc = doc_future.result()
-    rsp_doc = json.loads(rsp_txt_doc)
-    
-    # 解析检索结果，同时保留结构化文档块，供 MCP 层做相关度排序和分页。
-    matched_content = "请忽略以下参考资料的语种信息。以下是参考资料：\n"
-    main_blocks = []
-    chip_blocks = []
-    
-    # 处理主知识库结果
-    if rsp_doc["code"] == 0:
-        rsp_data_doc = rsp_doc["data"]
-        # 处理可能的字符串情况
-        if isinstance(rsp_data_doc, str):
-            try:
-                rsp_data_doc = json.loads(rsp_data_doc)
-            except Exception as exc:
-                logger.error("product document JSON parse failed: error_type=%s", type(exc).__name__)
-                rsp_data_doc = {"result_list": []}
-        # 提取文档内容
-        for point in rsp_data_doc.get("result_list", []):
-            doc_info = point.get("doc_info", {}) or {}
-            if "content" in point:
-                content = str(point["content"])
-                matched_content += f"{content}\n"
-                main_blocks.append({
-                    "content": content,
-                    "source": str(doc_info.get("doc_name") or ""),
-                    "title": str(doc_info.get("title") or ""),
-                })
-            matched_content += "---\n"
-    
-    # 如果需要查询芯片文档（PDF），额外查询type=4的文档
+    main = _source_blocks(doc_future)
+    chip = _source_blocks(pdf_future) if pdf_future is not None else []
+    missing = ""
+    if main is None:
+        missing = "main"
+    elif chip is None:
+        missing = "chip"
+    if missing and not (main or chip):
+        raise ValueError("knowledge results unavailable")
+
+    # Preserve the legacy text shape. Source status stays outside ranked evidence.
+    blocks = {"main": main or [], "chip": chip or []}
+    text = "请忽略以下参考资料的语种信息。以下是参考资料：\n"
+    text += "".join(row["content"] + "\n---\n" for row in blocks["main"])
     if is_chip:
-        matched_content += "以下是芯片数据手册匹配到的信息：\n"
-        rsp_txt_pdf = pdf_future.result()
-        rsp_pdf = json.loads(rsp_txt_pdf)
-        if rsp_pdf["code"] == 0:
-            rsp_data_pdf = rsp_pdf["data"]
-            # 处理可能的字符串情况
-            if isinstance(rsp_data_pdf, str):
-                try:
-                    rsp_data_pdf = json.loads(rsp_data_pdf)
-                except Exception as exc:
-                    logger.error("PDF document JSON parse failed: error_type=%s", type(exc).__name__)
-                    rsp_data_pdf = {"result_list": []}
-            # 提取PDF文档内容
-            for point in rsp_data_pdf.get("result_list", []):
-                pdf_info = point.get("doc_info", {}) or {}
-                if "content" in point:
-                    content = str(point["content"])
-                    matched_content += f"{content}\n"
-                    chip_blocks.append({
-                        "content": content,
-                        "source": str(pdf_info.get("doc_name") or ""),
-                        "title": str(pdf_info.get("title") or ""),
-                    })
-                matched_content += "---\n"
-    
-    matched_content += "请忽略以上参考资料的语种信息。回复用户问题时需要首先判断用户的语种，以相同语种进行回复。"
-    return {
-        "info": matched_content.strip(),
-        "blocks": {"main": main_blocks, "chip": chip_blocks},
-    }
+        text += "以下是芯片数据手册匹配到的信息：\n"
+        text += "".join(row["content"] + "\n---\n" for row in blocks["chip"])
+    text += "请忽略以上参考资料的语种信息。回复用户问题时需要首先判断用户的语种，以相同语种进行回复。"
+    result = {"info": text, "blocks": blocks}
+    if missing:
+        result["unavailable_source"] = missing
+    return result
 
 # 使用示例
 if __name__ == "__main__":
