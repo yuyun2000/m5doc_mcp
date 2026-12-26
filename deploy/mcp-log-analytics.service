@@ -1,0 +1,23 @@
+[Unit]
+Description=M5Stack MCP Log Analytics
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mcp-analytics
+Group=mcp-analytics
+WorkingDirectory=/opt/mcp-log-analytics
+EnvironmentFile=/opt/mcp-log-analytics/.env
+ExecStart=/opt/mcp-log-analytics/.venv/bin/python /opt/mcp-log-analytics/server.py
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=20
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/mcp-log-analytics/data
+
+[Install]
+WantedBy=multi-user.target

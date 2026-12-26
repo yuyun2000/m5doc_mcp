@@ -1,0 +1,4 @@
+interface:
+  display_name: "M5Doc MCP 反馈运营"
+  short_description: "查询文档 MCP 统计、反馈原文并闭环更新处理状态"
+  default_prompt: "使用 $m5doc-analytics-ops 查询本周文档 MCP 统计，并整理未处理 Feedback。"

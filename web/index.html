@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>MCP 日志分析</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/assets/app.css">
+</head>
+<body data-page="dashboard">
+  <header class="app-header">
+    <div class="header-inner">
+      <a class="brand" href="/" aria-label="MCP 日志分析首页">
+        <span class="brand-mark">M5</span>
+        <span><strong>MCP 日志分析</strong><small>m5doc-mcp</small></span>
+      </a>
+      <nav class="primary-nav" aria-label="主导航">
+        <a class="active" href="/">统计</a>
+        <a href="/feedback">Feedback</a>
+      </nav>
+      <div class="header-actions">
+        <span class="sync-state" id="sync-state"><span class="status-dot"></span>等待数据</span>
+        <button class="icon-button" id="refresh-button" type="button" title="刷新数据" aria-label="刷新数据">
+          <i data-lucide="refresh-cw" aria-hidden="true"></i>
+        </button>
+        <button class="icon-button" data-logout type="button" title="退出登录" aria-label="退出登录">
+          <i data-lucide="log-out" aria-hidden="true"></i>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <section class="toolbar-band" aria-label="统计范围">
+      <div class="toolbar-inner">
+        <div class="segmented" id="range-presets" aria-label="快捷日期范围">
+          <button type="button" data-days="7" class="active">7 天</button>
+          <button type="button" data-days="30">30 天</button>
+          <button type="button" data-days="0">全部</button>
+        </div>
+        <div class="date-fields">
+          <label>开始<input id="start-date" type="date"></label>
+          <span aria-hidden="true">至</span>
+          <label>结束<input id="end-date" type="date"></label>
+        </div>
+      </div>
+    </section>
+
+    <div class="page-shell">
+      <section class="summary-grid" aria-label="核心统计">
+        <article><span>工具调用</span><strong id="metric-tool-calls">--</strong><small id="metric-tools-note">MCP tools/call</small></article>
+        <article><span>知识检索</span><strong id="metric-searches">--</strong><small>knowledge_search</small></article>
+        <article><span>有效 Feedback</span><strong id="metric-feedback">--</strong><small id="metric-noise-note">默认排除噪声</small></article>
+        <article><span>独立客户端</span><strong id="metric-clients">--</strong><small>指纹去重</small></article>
+        <article><span>平均耗时</span><strong id="metric-duration">--</strong><small>工具调用</small></article>
+        <article><span>异常事件</span><strong id="metric-errors">--</strong><small>HTTP 5xx + 工具调用失败</small></article>
+      </section>
+
+      <section class="content-section trend-section">
+        <div class="section-heading">
+          <div><h1>使用趋势</h1><p id="range-label">--</p></div>
+          <div class="chart-legend" aria-label="图例">
+            <span><b class="legend-tool"></b>工具调用</span>
+            <span><b class="legend-client"></b>独立客户端</span>
+            <span><b class="legend-feedback"></b>Feedback</span>
+          </div>
+        </div>
+        <div class="chart-wrap"><canvas id="trend-chart" aria-label="每日使用趋势图"></canvas></div>
+      </section>
+
+      <section class="content-section split-section source-split-section">
+        <div class="distribution-panel">
+          <div class="section-heading"><div><h2>工具分布</h2><p>业务调用次数</p></div></div>
+          <div class="bar-list" id="tools-list"></div>
+        </div>
+        <div class="distribution-panel">
+          <div class="section-heading"><div><h2>来源归属</h2><p>HTTP 请求 / 工具调用 / 有效 Feedback</p></div></div>
+          <div class="bar-list origins" id="origins-list"></div>
+        </div>
+        <div class="distribution-panel">
+          <div class="section-heading"><div><h2>Agent 类型</h2><p>按工具调用归因；优先使用 MCP 客户端名称</p></div></div>
+          <div class="bar-list" id="clients-list"></div>
+          <p class="total-caption">SDK 表示已知运行库，具体 Agent 未上报；Unknown 表示身份不足。</p>
+        </div>
+      </section>
+
+      <section class="content-section table-section">
+        <div class="section-heading">
+          <div><h2>IP 来源</h2><p>默认掩码；地理位置需在服务器显式启用</p></div>
+          <span class="total-caption" id="http-request-count">-- HTTP 请求</span>
+        </div>
+        <div class="table-scroll">
+          <table>
+            <thead><tr><th>来源 IP</th><th>来源归属</th><th>范围</th><th>位置</th><th class="numeric">请求次数</th></tr></thead>
+            <tbody id="ip-table"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="content-section split-section compact-bottom">
+        <div class="distribution-panel">
+          <div class="section-heading"><div><h2>HTTP 状态</h2><p>全部真实响应，包含协议探测</p></div></div>
+          <div class="bar-list" id="status-list"></div>
+        </div>
+        <div class="distribution-panel">
+          <div class="section-heading"><div><h2>访问路径</h2><p>协议与健康检查</p></div></div>
+          <div class="bar-list" id="paths-list"></div>
+        </div>
+      </section>
+
+      <section class="content-section table-section">
+        <div class="section-heading">
+          <div><h2>HTTP 诊断</h2><p id="http-diagnostics-note">正在分析协议探测与异常路径</p></div>
+        </div>
+        <div class="bar-list" id="traffic-list"></div>
+        <p class="total-caption">未启用 OAuth 的服务返回发现探测 404 属正常行为；POST /sse 的 405 可通过传输兼容修复。下表保留真实 404，业务路径错误需单独排查。</p>
+        <div class="table-scroll">
+          <table>
+            <thead><tr><th>方法</th><th>404 路径</th><th>判定</th><th class="numeric">次数</th></tr></thead>
+            <tbody id="not-found-table"></tbody>
+          </table>
+        </div>
+        <p class="total-caption" id="not-found-caption"></p>
+      </section>
+    </div>
+  </main>
+
+  <div class="login-layer" id="login-layer" hidden>
+    <form class="login-dialog" id="login-form">
+      <span class="brand-mark">M5</span>
+      <h2>MCP 日志分析</h2>
+      <label>访问密码<input id="password" type="password" autocomplete="current-password" required autofocus></label>
+      <p class="form-error" id="login-error" role="alert"></p>
+      <button class="primary-button" type="submit">登录</button>
+    </form>
+  </div>
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <script src="/assets/vendor/lucide.min.js"></script>
+  <script src="/assets/common.js"></script>
+  <script src="/assets/dashboard.js"></script>
+</body>
+</html>

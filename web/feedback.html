@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Feedback · MCP 日志分析</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/assets/app.css">
+</head>
+<body data-page="feedback">
+  <header class="app-header">
+    <div class="header-inner">
+      <a class="brand" href="/" aria-label="MCP 日志分析首页">
+        <span class="brand-mark">M5</span>
+        <span><strong>MCP 日志分析</strong><small>m5doc-mcp</small></span>
+      </a>
+      <nav class="primary-nav" aria-label="主导航">
+        <a href="/">统计</a>
+        <a class="active" href="/feedback">Feedback</a>
+      </nav>
+      <div class="header-actions">
+        <button class="icon-button" id="refresh-button" type="button" title="刷新数据" aria-label="刷新数据">
+          <i data-lucide="refresh-cw" aria-hidden="true"></i>
+        </button>
+        <button class="icon-button" data-logout type="button" title="退出登录" aria-label="退出登录">
+          <i data-lucide="log-out" aria-hidden="true"></i>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <section class="toolbar-band feedback-toolbar" aria-label="Feedback 筛选">
+      <div class="toolbar-inner feedback-filter-grid">
+        <label class="search-field">
+          <i data-lucide="search" aria-hidden="true"></i>
+          <input id="feedback-search" type="search" placeholder="搜索问题、原因、结果、产品" autocomplete="off">
+        </label>
+        <label>分类<select id="category-filter"><option value="">全部分类</option></select></label>
+        <label>优先级<select id="priority-filter"><option value="">全部优先级</option></select></label>
+        <label>严重度<select id="severity-filter"><option value="">全部严重度</option></select></label>
+        <label>处理状态<select id="processing-status-filter"><option value="">全部状态</option></select></label>
+        <label>来源<select id="source-origin-filter"><option value="">全部来源</option></select></label>
+        <label class="check-field"><input id="noise-filter" type="checkbox"><span>显示噪声</span></label>
+        <div class="date-fields feedback-dates">
+          <label>开始<input id="start-date" type="date"></label>
+          <span aria-hidden="true">至</span>
+          <label>结束<input id="end-date" type="date"></label>
+        </div>
+      </div>
+    </section>
+
+    <div class="page-shell feedback-page">
+      <section class="feedback-heading">
+        <div><h1>原始 Feedback</h1><p id="feedback-count">--</p></div>
+        <div class="feedback-summary" id="feedback-summary"></div>
+      </section>
+
+      <section class="feedback-workspace">
+        <div class="feedback-list-pane">
+          <div id="feedback-list" class="feedback-list"></div>
+          <div class="pagination">
+            <button class="secondary-button" id="previous-page" type="button"><i data-lucide="chevron-left"></i><span>上一页</span></button>
+            <span id="page-label">--</span>
+            <button class="secondary-button" id="next-page" type="button"><span>下一页</span><i data-lucide="chevron-right"></i></button>
+          </div>
+        </div>
+        <aside class="feedback-detail" id="feedback-detail" aria-live="polite">
+          <div class="detail-empty">
+            <i data-lucide="message-square-text" aria-hidden="true"></i>
+            <p>选择一条 Feedback</p>
+          </div>
+        </aside>
+      </section>
+    </div>
+  </main>
+
+  <div class="login-layer" id="login-layer" hidden>
+    <form class="login-dialog" id="login-form">
+      <span class="brand-mark">M5</span>
+      <h2>MCP 日志分析</h2>
+      <label>访问密码<input id="password" type="password" autocomplete="current-password" required autofocus></label>
+      <p class="form-error" id="login-error" role="alert"></p>
+      <button class="primary-button" type="submit">登录</button>
+    </form>
+  </div>
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <script src="/assets/vendor/lucide.min.js"></script>
+  <script src="/assets/common.js"></script>
+  <script src="/assets/feedback.js"></script>
+</body>
+</html>
