@@ -30,6 +30,10 @@ Set `is_chip` to `true` for datasheets. Source excerpts keep their original lang
 For queries containing Han characters the server retains Chinese headings. Other
 queries use English headings. Clients should reply in the user's preferred language.
 
+Keep model names, SKUs and API identifiers intact. Duplicate records from the same
+source are removed before ranking. If one source fails, the response identifies the
+unavailable source and keeps the other excerpts. Retry if you need the missing source.
+
 Pages default to a 12,000-character limit. When `has_more` is true and you still need
 evidence, repeat the same request with `offset` set to the returned `next_offset`.
 Each page reruns retrieval. Read `returned_chars` and `total_chars` from
@@ -51,6 +55,9 @@ The server listens on all interfaces by default. Keep the host and origin checks
 
 新客户端使用 Streamable HTTP 地址 `https://mcp.m5stack.com/mcp`，已有 SSE 客户端可继续使用
 `https://mcp.m5stack.com/sse`。也可通过 [ModelScope](https://www.modelscope.cn/mcp/servers/yuyun2000/m5stack-doc-server) 连接。
+
+主检索与芯片检索分别跳过空内容并合并完全相同的记录。一个来源失败时，仍可返回另一个来源的可用片段并提示重试。没有可用片段且来源异常时，工具返回错误。
+本地词法排序遇到同分产品片段时，优先展示唯一匹配完整型号或 SKU 的产品。可将配置项 `volcengine.product_tiebreak` 设为 `false` 关闭同分处理。该设置不会改变 JEV 返回的次序。
 
 工具说明统一使用英文。含汉字的查询沿用中文检索提示，其余查询使用英文提示。资料原文保留原语言，客户端按用户语言回答。
 

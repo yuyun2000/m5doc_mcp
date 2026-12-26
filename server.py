@@ -34,7 +34,7 @@ from cloud_logging import (
 )
 from jev_ranker import JevRankError, JevRanker, load_jev_config
 from mcp_config import load_mcp_server_config
-from rag import retrieve_knowledge_text
+from rag import order_product_ties, retrieve_knowledge_text
 from rate_limit import PerIpRateLimitMiddleware, rate_limiter
 
 configure_cloud_logging(cloud_logger)
@@ -335,10 +335,11 @@ def lexical_rank_search_blocks(
 ) -> list[dict]:
     """Deterministic local ranking used only when JEV is disabled/unavailable."""
     terms = search_query_terms(query)
-    main_ranked = sorted(
-        main_blocks,
-        key=lambda block: -rank_search_block(block, terms),
+    scored = sorted(
+        ((rank_search_block(block, terms), block) for block in main_blocks),
+        key=lambda pair: -pair[0],
     )
+    main_ranked = order_product_ties(query, scored)
     chip_ranked = sorted(
         chip_blocks,
         key=lambda block: -rank_search_block(block, terms),
@@ -349,7 +350,7 @@ def lexical_rank_search_blocks(
 
 
 def build_search_document(
-    blocks: list[dict], *, english: bool = False
+    blocks: list[dict], *, english: bool = False, unavailable_source: str = ""
 ) -> tuple[str, list[tuple[int, int]]]:
     """Build the MCP text and content spans for complete-block pagination.
 
@@ -359,6 +360,16 @@ def build_search_document(
     """
     # Localize only the wrapper, before calculating offsets. Keep sources verbatim.
     intro = SEARCH_INTRO_EN if english else SEARCH_INTRO_TEXT
+    if unavailable_source == "main":
+        intro += (
+            "\nMain documentation unavailable. Please retry."
+            if english else "\n主知识库暂不可用，请稍后重试。"
+        )
+    elif unavailable_source == "chip":
+        intro += (
+            "\nChip datasheets unavailable. Please retry."
+            if english else "\n芯片资料暂不可用，请稍后重试。"
+        )
     outro = SEARCH_OUTRO_EN if english else SEARCH_OUTRO_PREFIX
     formatted = [format_search_block(block, english=english) for block in blocks]
     if not formatted:
@@ -556,15 +567,21 @@ def rank_search_document(
     main_blocks, chip_blocks = extract_search_blocks(result)
     if not main_blocks and not chip_blocks:
         raw = extract_search_text(result)
-        if english and raw.startswith(SEARCH_INTRO_TEXT) and raw.endswith(SEARCH_OUTRO_PREFIX):
-            raw = "No documentation excerpts returned. Try the exact model or a broader filter."
+        if raw.startswith(SEARCH_INTRO_TEXT) and raw.endswith(SEARCH_OUTRO_PREFIX):
+            raw = (
+                "No documentation excerpts returned. Try the exact model or a broader filter."
+                if english else "未匹配到参考片段，请尝试完整型号或放宽检索范围。"
+            )
         return raw, None, "legacy"
 
+    missing = result.get("unavailable_source", "")
     if jev_ranker.configured:
         candidates = retrieval_order_search_blocks(main_blocks, chip_blocks, is_chip)
         try:
             ranked = jev_ranker.rank(query, candidates)
-            text, spans = build_search_document(ranked.blocks, english=english)
+            text, spans = build_search_document(
+                ranked.blocks, english=english, unavailable_source=missing
+            )
             logger.info(
                 "jev ranking ok: candidates=%d selected=%d latency_ms=%.0f model=%s",
                 len(candidates),
@@ -580,7 +597,9 @@ def rank_search_document(
             )
 
     fallback_blocks = lexical_rank_search_blocks(main_blocks, chip_blocks, query, is_chip)
-    text, spans = build_search_document(fallback_blocks, english=english)
+    text, spans = build_search_document(
+        fallback_blocks, english=english, unavailable_source=missing
+    )
     return text, spans, "lexical"
 
 
@@ -992,7 +1011,7 @@ async def knowledge_search_tool(
         str,
         Field(
             min_length=1, max_length=20000,
-            description="Question or keywords, including the product model, interface or API.",
+            description="Question or keywords, including the exact model, SKU, interface or API identifier.",
         ),
     ],
     is_chip: Annotated[

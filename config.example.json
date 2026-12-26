@@ -10,6 +10,7 @@
         "pool_connections": 32,
         "pool_maxsize": 64,
         "internal_workers": 64,
+        "product_tiebreak": true,
         "knowledge_base_name": "m5stack",
         "project": "default",
         "region": "cn-north-1",
