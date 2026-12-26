@@ -9,6 +9,7 @@ import os
 import re
 import time
 import uuid
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from typing import Annotated, Literal
@@ -418,6 +419,14 @@ def _clean_split_point(text: str, start: int, limit: int) -> int:
     return limit
 
 
+def _pagination_footer(start: int, end: int, total: int) -> str:
+    return (
+        "\n\n[knowledge_search pagination: showing characters "
+        f"{start}-{end} of {total}; call again with "
+        f"offset={end} for the next page]"
+    )
+
+
 def _paginate_segmented_text(
     text: str,
     offset: int,
@@ -469,6 +478,12 @@ def _paginate_segmented_text(
                 page_end = seg_start
             else:
                 page_end = last_complete_end
+        elif seg_end - seg_start <= body_budget:
+            # Only the heading or separator put this block over budget. Use
+            # spare footer space if possible, otherwise defer the whole block.
+            footer = _pagination_footer(page_offset, seg_end, total_chars)
+            fits = seg_end - page_offset + len(footer) <= page_max_chars
+            page_end = seg_end if fits else seg_start
         else:
             page_end = _clean_split_point(
                 text,
@@ -493,11 +508,7 @@ def _paginate_segmented_text(
             "has_more": False,
         }
 
-    footer = (
-        "\n\n[knowledge_search pagination: showing characters "
-        f"{page_offset}-{page_end} of {total_chars}; call again with "
-        f"offset={page_end} for the next page]"
-    )
+    footer = _pagination_footer(page_offset, page_end, total_chars)
     if len(footer) > SEARCH_PAGINATION_FOOTER_RESERVE:
         raise RuntimeError("pagination footer exceeded reserved budget")
     page_text = text[page_offset:page_end] + footer
@@ -537,11 +548,7 @@ def paginate_search_text(
 
     if remaining_chars > page_max_chars:
         page_end = page_offset + page_max_chars - SEARCH_PAGINATION_FOOTER_RESERVE
-        footer = (
-            "\n\n[knowledge_search pagination: showing characters "
-            f"{page_offset}-{page_end} of {total_chars}; call again with "
-            f"offset={page_end} for the next page]"
-        )
+        footer = _pagination_footer(page_offset, page_end, total_chars)
         if len(footer) > SEARCH_PAGINATION_FOOTER_RESERVE:
             raise RuntimeError("pagination footer exceeded reserved budget")
 
@@ -554,6 +561,37 @@ def paginate_search_text(
         "returned_chars": page_end - page_offset,
         "has_more": has_more,
     }
+
+
+class _SearchContinuations:
+    """Check recent multi-source offsets on the event loop, keeping only process-local hashes."""
+
+    def __init__(self, limit: int = 4096, ttl: float = 300):
+        self.limit = limit
+        self.ttl = ttl
+        self.pages: OrderedDict[tuple[int, int], tuple[float, int]] = OrderedDict()
+
+    def check(self, key: int, offset: int, next_offset: int | None, text: str) -> bool:
+        now = time.monotonic()
+        while self.pages and next(iter(self.pages.values()))[0] <= now:
+            self.pages.popitem(last=False)
+
+        # An arbitrary character offset is still valid for legacy callers.
+        # Only reject a known continuation when the underlying document changed.
+        revision = hash(text)
+        previous = self.pages.get((key, offset))
+        if previous is not None and previous[1] != revision:
+            return False
+        if next_offset is not None:
+            cursor = (key, next_offset)
+            self.pages[cursor] = (now + self.ttl, revision)
+            self.pages.move_to_end(cursor)
+            if len(self.pages) > self.limit:
+                self.pages.popitem(last=False)
+        return True
+
+
+_search_continuations = _SearchContinuations()
 
 
 def rank_search_document(
@@ -767,10 +805,28 @@ async def _execute_tool(
                     is_error=True,
                 )
 
-            outcome = "success"
             result_text, pagination = paginate_search_text(
                 ranked_result_text, search_offset, segment_spans=segment_spans
             )
+            if is_chip and (search_offset or pagination["has_more"]):
+                # Legacy SSE supplies the session on the message POST. For
+                # stateless HTTP, scope identical searches by client when known.
+                metadata = {**request_metadata, **current_mcp_metadata(ctx)}
+                scope = metadata.get("mcp_session_id") or metadata.get("client_ip", "")
+                key = hash((scope, str(query), filter_type))
+                if not _search_continuations.check(
+                    key, search_offset, pagination["next_offset"], ranked_result_text
+                ):
+                    error_type = "search_results_changed"
+                    return make_result(
+                        message(
+                            "Search results changed. Restart the search with offset=0.",
+                            "检索结果已变化，请从 offset=0 重新检索。",
+                        ),
+                        outcome,
+                        is_error=True,
+                    )
+            outcome = "success"
             result_len = len(result_text)
             result_total_len = int(pagination["total_chars"] or 0)
             result_has_more = bool(pagination["has_more"])

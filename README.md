@@ -37,7 +37,11 @@ unavailable source and keeps the other excerpts. Retry if you need the missing s
 Pages default to a 12,000-character limit. When `has_more` is true and you still need
 evidence, repeat the same request with `offset` set to the returned `next_offset`.
 Each page reruns retrieval. Read `returned_chars` and `total_chars` from
-`structuredContent` instead of counting the pagination notice.
+`structuredContent` instead of counting the pagination notice. For searches with
+`is_chip=true`, restart at `offset=0` if the server reports that the results changed.
+This check uses up to 4,096 recent offsets per process for five minutes. It stores
+only hashes and pagination metadata. It cannot catch changes after expiry,
+eviction, a restart or a switch to another worker.
 
 **Privacy.** Search terms, questions and feedback can be logged for service maintenance.
 The service can also record IP addresses and client metadata. Remove credentials,
@@ -57,6 +61,7 @@ The server listens on all interfaces by default. Keep the host and origin checks
 `https://mcp.m5stack.com/sse`。也可通过 [ModelScope](https://www.modelscope.cn/mcp/servers/yuyun2000/m5stack-doc-server) 连接。
 
 主检索与芯片检索分别跳过空内容并合并完全相同的记录。一个来源失败时，仍可返回另一个来源的可用片段并提示重试。没有可用片段且来源异常时，工具返回错误。
+当 `is_chip=true` 且续页时发现检索结果发生变化，请丢弃旧分页，从 `offset=0` 重新检索。每个进程只在内存中保存最近 5 分钟内最多 4,096 条哈希值及分页元数据，记录过期、淘汰或切换进程后仍按原有字符偏移处理。
 本地词法排序遇到同分产品片段时，优先展示唯一匹配完整型号或 SKU 的产品。可将配置项 `volcengine.product_tiebreak` 设为 `false` 关闭同分处理。该设置不会改变 JEV 返回的次序。
 
 工具说明统一使用英文。含汉字的查询沿用中文检索提示，其余查询使用英文提示。资料原文保留原语言，客户端按用户语言回答。

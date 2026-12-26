@@ -262,7 +262,7 @@ def order_product_ties(query, ranked):
         r"比较|对比|区别|差异|\b(?:vs|versus|compare|difference)\b", query
     ):
         return result
-    matches = set()
+    products_by_label = {}
     groups = {}
     for i, (score, block) in enumerate(ranked):
         labels = _product_labels(block["content"])
@@ -270,11 +270,22 @@ def order_product_ties(query, ranked):
             continue
         groups.setdefault(score, []).append((i, labels))
         for label in labels:
-            if len(label) >= 3 and re.search(
-                rf"(?<![a-z0-9_-]){re.escape(label)}(?![a-z0-9_+-]|\.[0-9])", query
-            ):
-                matches.add(labels)
-                break
+            if len(label) >= 3:
+                products_by_label.setdefault(label, set()).add(labels)
+    if not products_by_label:
+        return result
+
+    # Match the longest label at each position. A separate mention of the
+    # shorter model still counts, as does a SKU shared by several products.
+    alternatives = "|".join(
+        re.escape(label) for label in sorted(products_by_label, key=len, reverse=True)
+    )
+    pattern = rf"(?<![a-z0-9_-])(?:{alternatives})(?![a-z0-9_+-]|\.[0-9])"
+    matches = set()
+    for match in re.finditer(pattern, query):
+        matches.update(products_by_label[match.group()])
+        if len(matches) > 1:
+            return result
     if len(matches) == 1:
         for group in groups.values():
             ordered = sorted(group, key=lambda row: row[1] not in matches)
