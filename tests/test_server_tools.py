@@ -56,6 +56,8 @@ class ServerToolTests(unittest.IsolatedAsyncioTestCase):
                 "total_chars",
                 "returned_chars",
                 "has_more",
+                "attachments",
+                "attachments_truncated",
             },
         )
         self.assertTrue(tools[0].annotations.read_only_hint)

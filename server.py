@@ -36,6 +36,7 @@ from cloud_logging import (
 from jev_ranker import JevRankError, JevRanker, load_jev_config
 from mcp_config import load_mcp_server_config
 from rag import order_product_ties, retrieve_knowledge_text
+from search_attachments import SearchAttachment, page_attachments
 from rate_limit import PerIpRateLimitMiddleware, rate_limiter
 
 configure_cloud_logging(cloud_logger)
@@ -100,6 +101,8 @@ class SearchToolOutput(BasicToolOutput):
     total_chars: int = 0
     returned_chars: int = 0
     has_more: bool = False
+    attachments: list[SearchAttachment] = Field(default_factory=list)
+    attachments_truncated: bool = False
 
 
 class FeedbackToolOutput(BasicToolOutput):
@@ -690,7 +693,8 @@ server = mcp
 SEARCH_DESCRIPTION = """Search official M5Stack docs for specifications, pinouts, power requirements,
 compatibility, APIs, code examples and troubleshooting. Use is_chip for datasheets.
 Pages contain up to 12,000 characters by default. If evidence is missing and has_more
-is true, repeat the same query and filters with offset set to next_offset."""
+is true, repeat the same query and filters with offset set to next_offset.
+Structured attachments identify page images and PDFs by source section and type."""
 
 ANSWER_DESCRIPTION = """Ask the M5Stack field application engineering (FAE) AI for a technical
 explanation, hardware recommendation or troubleshooting steps. Allow a minute or more
@@ -830,7 +834,13 @@ async def _execute_tool(
             result_len = len(result_text)
             result_total_len = int(pagination["total_chars"] or 0)
             result_has_more = bool(pagination["has_more"])
-            return make_result(result_text, outcome, **pagination)
+            attachments, truncated = page_attachments(
+                ranked_result_text, segment_spans, pagination["offset"], pagination["returned_chars"]
+            )
+            return make_result(
+                result_text, outcome, **pagination,
+                attachments=attachments, attachments_truncated=truncated,
+            )
 
         if name == AI_ANSWER_TOOL_NAME:
             question = arguments.get("question") if arguments else None
