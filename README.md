@@ -43,6 +43,14 @@ This check uses up to 4,096 recent offsets per process for five minutes. It stor
 only hashes and pagination metadata. It cannot catch changes after expiry,
 eviction, a restart or a switch to another worker.
 
+Search pages include an optional `structuredContent.attachments` array. Each entry
+gives the URL of an image or PDF, its `url_offset` in the complete ranked text,
+the source `section`, `product`, `sku`, `version` and `resource_type`. Missing source
+fields are null. Types are `appearance`, `pinout`, `dimensions`, `diagram`,
+`schematic` and `unknown`. Use only `appearance` for product galleries. A split
+URL appears once, on the page containing its last character. When
+`attachments_truncated` is true, the page has more than 64 matching links.
+
 **Privacy.** Search terms, questions and feedback can be logged for service maintenance.
 The service can also record IP addresses and client metadata. Remove credentials,
 customer data and other sensitive information before calling any tool.
@@ -215,6 +223,10 @@ cp config.example.json config.json
 - `knowledge_search`：快速检索 M5Stack 文档和芯片资料，通常 1 秒左右返回原始参考片段；保持原有工具名和必填参数 `query`，兼容老客户端。单次输出默认最多 12,000 字符，避免 UIFlow2 等宽泛查询产生约 110k 字符的超大工具结果。
   火山知识库的 rerank 已关闭；检索返回的文档块会由 JEV 通过**单次 `choice` 请求**（所有候选作为选项）给出概率，默认保留 top-3 完整段落，并在 `is_chip=true` 时保留 `【芯片文档：来源】` 标记。JEV 未配置或请求失败时回退到本地词法排序，服务不会因 JEV 故障中断。
   分页优先按完整文档块边界切分，只有单个块超过字符预算时才会拆分该块。首次调用省略 `offset` 或传 `0`；若文本末尾出现分页提示，使用结构化结果里的 `next_offset` 继续取下一页。结构化结果包含 `offset`、`next_offset`、`total_chars`、`returned_chars`、`has_more`。分页会重新执行同一查询，因此客户端应复用完全相同的 `query`、`filter_type` 和 `is_chip`。
+
+  `structuredContent.attachments` 按正文顺序提供本页 HTML 和 Markdown 中的 HTTP(S) 图片及 PDF 链接。每项包含 `url` 和在完整排序正文中的起始字符位置 `url_offset`（从 0 开始）。来源章节 `section`、产品名 `product`、`sku`、`version` 取自原文分段字段，缺失时为 `null`。版本仅采用产品名中明确写出的版本号。
+
+  `resource_type` 可为外观 `appearance`、引脚 `pinout`、尺寸 `dimensions`、示意图 `diagram`、原理图 `schematic` 或 `unknown`。客户端展示产品相册时只选 `appearance`。分类依据查看器、附件标签、文件名和章节标题，服务不会访问链接。只识别带常见图片或 PDF 后缀、长度不超过 2,048 字符的链接。链接跨页时归入包含其末字符的页面。每页最多列出 64 处匹配，超出时 `attachments_truncated` 为 `true`。原文和分页字段保持不变。
 - `knowledge_answer`：将用户问题直接发送到 M5Stack FAE AI，通过 OpenAI 兼容接口返回整理后的专业回复；复杂问题可能耗时 1 分钟以上，客户端需要等待，除非工具返回错误。
 - `knowledge_feedback`：Agent 在资料缺失、内容错误、功能未覆盖、示例损坏或工具异常时主动提交反馈；反馈会以 `manual_review=true`、`priority=high` 写入云日志并返回 `feedback_id`，供 M5Stack 人工评估和补充。
 
